@@ -248,6 +248,26 @@ describe("AdaptiveThinkingPlugin", () => {
     expect(system[0]).not.toContain("You MUST manage reasoning effort actively");
   });
 
+  test("merges guidance into the existing system prompt", async () => {
+    const sessionID = "existing-system-prompt";
+    const { client } = createClient(sessionID, [createMessage("medium")]);
+    const plugin = await AdaptiveThinkingPlugin({ client } as never);
+    const system: string[] = ["Base prompt."];
+
+    await plugin["experimental.chat.system.transform"]!(
+      {
+        sessionID,
+        model: { variants },
+      } as never,
+      { system },
+    );
+
+    expect(system).toHaveLength(1);
+    expect(system[0]?.startsWith("Base prompt.\n\n")).toBe(true);
+    expect(system[0]).toContain("Current reasoning effort level: medium.");
+    expect(system[0]?.trimEnd().endsWith("justifies changing levels.")).toBe(true);
+  });
+
   test("ignores cached reasoning effort when it is invalid for the current model", async () => {
     const sessionID = "stale-cached-variant";
     const switchedModelVariants = {
