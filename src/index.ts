@@ -338,14 +338,20 @@ export const AdaptiveThinkingPlugin: Plugin = async ({ client }, options) => {
         }
       }
 
-      system.push(
+      const guidance =
         config.systemPrompt.trim() +
-          " " +
-          (variant ? `Current reasoning effort level: ${variant}. ` : "") +
-          `Valid reasoning effort levels for this session: ${variants.join(", ")}. ` +
-          `To change your reasoning effort, use the \`${config.toolName}\` tool with one of the valid levels. ` +
-          "Only call it when the task complexity justifies changing levels.",
-      );
+        " " +
+        (variant ? `Current reasoning effort level: ${variant}. ` : "") +
+        `Valid reasoning effort levels for this session: ${variants.join(", ")}. ` +
+        `To change your reasoning effort, use the \`${config.toolName}\` tool with one of the valid levels. ` +
+        "Only call it when the task complexity justifies changing levels.";
+
+      const existing = system[0];
+      if (existing === undefined || !existing) {
+        system.push(guidance);
+      } else {
+        system[0] = `${existing}\n\n${guidance}`;
+      }
     },
   };
 };
