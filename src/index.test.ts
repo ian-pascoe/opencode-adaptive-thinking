@@ -1,418 +1,438 @@
-import { describe, expect, test, vi } from "vitest";
-import { AdaptiveThinkingPlugin } from "./index";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import AdaptiveThinkingPlugin from "./index.js";
 
-const variants = {
-  none: {},
-  low: {},
-  medium: {},
-  high: {},
-  xhigh: {},
-};
+type AnyHook = (event: any) => Promise<void> | void;
 
-const createClient = (sessionID: string, messages: Array<unknown> = []) => {
-  const promptAsync = vi.fn(async () => ({ error: undefined }));
+interface MockToolDefinition {
+  name: string;
+  description: string;
+  input: unknown;
+  execute: (input: any, context: any) => Promise<{ content?: string }>;
+}
 
-  return {
-    client: {
-      session: {
-        messages: vi.fn(async () => ({ data: messages, error: undefined })),
-        promptAsync,
-      },
-      provider: {
-        list: vi.fn(async () => ({
-          data: {
-            all: [
-              {
-                id: "provider",
-                models: {
-                  model: { variants },
-                },
-              },
-            ],
-          },
-          error: undefined,
-        })),
-      },
-      app: {
-        agents: vi.fn(async () => ({ data: [], error: undefined })),
-        log: vi.fn(),
-      },
-      tui: {
-        showToast: vi.fn(),
-      },
+interface MockEventQueue {
+  push(event: unknown): void;
+  finish(): void;
+  fail(error: unknown): void;
+}
+
+function createEventQueue() {
+  const buffered: unknown[] = [];
+  let waiting:
+    | {
+        resolve: (result: IteratorResult<unknown>) => void;
+        reject: (error: unknown) => void;
+      }
+    | undefined;
+  let closed = false;
+  let failure: unknown;
+
+  const queue: MockEventQueue = {
+    push(event) {
+      if (closed) return;
+      if (waiting) {
+        const current = waiting;
+        waiting = undefined;
+        current.resolve({ value: event, done: false });
+      } else {
+        buffered.push(event);
+      }
     },
-    toolContext: {
-      sessionID,
-      messageID: "message",
-      agent: "agent",
-      directory: "/tmp",
-      worktree: "/tmp",
-      abort: new AbortController().signal,
-      metadata: vi.fn(),
-      ask: vi.fn(),
+    finish() {
+      closed = true;
+      if (waiting) {
+        const current = waiting;
+        waiting = undefined;
+        current.resolve({ value: undefined, done: true });
+      }
+    },
+    fail(error) {
+      closed = true;
+      failure = error;
+      if (waiting) {
+        const current = waiting;
+        waiting = undefined;
+        current.reject(error);
+      }
     },
   };
-};
 
-const createMessage = (variant = "medium") => ({
-  info: {
-    id: "message",
-    role: "user",
-    agent: "agent",
-    model: {
-      providerID: "provider",
-      modelID: "model",
-      variant,
-    },
-  },
-  parts: [],
-});
-
-const createAgentMessage = (agent: string) => ({
-  info: {
-    id: `message-${agent}`,
-    role: "user",
-    agent,
-  },
-  parts: [],
-});
-
-const setReasoningEffort = async (
-  plugin: Awaited<ReturnType<typeof AdaptiveThinkingPlugin>>,
-  args: { level: string; persist: boolean },
-  context: unknown,
-  toolName = "set_reasoning_effort",
-) => plugin.tool![toolName]!.execute(args, context as never);
-
-const touchTemporarySession = async (sessionID: string) => {
-  const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-  const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-  await setReasoningEffort(plugin, { level: "low", persist: false }, toolContext);
-
-  return { client, plugin };
-};
-
-describe("AdaptiveThinkingPlugin", () => {
-  test("uses defaults when no options are provided", async () => {
-    const sessionID = "default-options";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-    const system: string[] = [];
-
-    await setReasoningEffort(plugin, { level: "high", persist: true }, toolContext);
-    await plugin["experimental.chat.system.transform"]!(
-      {
-        sessionID,
-        model: { variants },
-      } as never,
-      { system },
-    );
-
-    expect(plugin.tool?.set_reasoning_effort?.description).toBe("Set your reasoning effort");
-    expect(client.session.promptAsync).toHaveBeenCalledWith(
-      expect.objectContaining({ body: expect.objectContaining({ variant: "high" }) }),
-    );
-    expect(system[0]).toContain("You MUST manage reasoning effort actively");
-    expect(system[0]).toContain("set_reasoning_effort");
-  });
-
-  test("preserves the calling agent and model when setting reasoning effort", async () => {
-    const sessionID = "preserve-agent-model";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    toolContext.agent = "custom-worker";
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-    await setReasoningEffort(plugin, { level: "high", persist: true }, toolContext);
-
-    expect(client.session.promptAsync).toHaveBeenCalledWith(
-      expect.objectContaining({
-        body: expect.objectContaining({
-          agent: "custom-worker",
-          model: { providerID: "provider", modelID: "model" },
-          variant: "high",
-        }),
-      }),
-    );
-  });
-
-  test("returns no hooks when disabled", async () => {
-    const { client } = createClient("disabled-plugin");
-    const plugin = await AdaptiveThinkingPlugin({ client } as never, { enabled: false });
-
-    expect(plugin).toEqual({});
-  });
-
-  test("logs configuration errors without creating hooks", async () => {
-    const { client } = createClient("invalid-config");
-    const plugin = await AdaptiveThinkingPlugin({ client } as never, { enabled: "yes" });
-
-    expect(plugin).toEqual({});
-    expect(client.tui.showToast).toHaveBeenCalledWith({
-      body: {
-        variant: "error",
-        message: "Invalid Adaptive Thinking plugin configuration, see logs for details",
-      },
-    });
-    expect(client.app.log).toHaveBeenCalledWith({
-      body: expect.objectContaining({
-        level: "error",
-        service: "opencode-adaptive-thinking",
-        message: expect.stringContaining("Invalid Adaptive Thinking plugin configuration"),
-      }),
-    });
-  });
-
-  test("suppresses configuration error toast when quiet is enabled", async () => {
-    const { client } = createClient("quiet-invalid-config");
-    const plugin = await AdaptiveThinkingPlugin({ client } as never, {
-      enabled: "yes",
-      quiet: true,
-    });
-
-    expect(plugin).toEqual({});
-    expect(client.tui.showToast).not.toHaveBeenCalled();
-    expect(client.app.log).toHaveBeenCalledWith({
-      body: expect.objectContaining({
-        level: "error",
-        service: "opencode-adaptive-thinking",
-        message: expect.stringContaining("Invalid Adaptive Thinking plugin configuration"),
-      }),
-    });
-  });
-
-  test("keeps log service name internal", async () => {
-    const sessionID = "fixed-service-name";
-    const { client, toolContext } = createClient(sessionID);
-    client.session.messages.mockResolvedValueOnce({
-      error: { data: { message: "unavailable" } },
-    } as never);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never, {
-      serviceName: "custom-service",
-    });
-
-    await setReasoningEffort(plugin, { level: "low", persist: false }, toolContext);
-
-    expect(client.app.log).toHaveBeenCalledWith({
-      body: expect.objectContaining({
-        service: "opencode-adaptive-thinking",
-      }),
-    });
-  });
-
-  test("uses configured tool name and description", async () => {
-    const sessionID = "custom-tool";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never, {
-      toolName: "adjust_reasoning",
-      toolDescription: "Adjust reasoning depth for the next response",
-    });
-
-    expect(plugin.tool?.set_reasoning_effort).toBeUndefined();
-    expect(plugin.tool?.adjust_reasoning?.description).toBe(
-      "Adjust reasoning depth for the next response",
-    );
-
-    await setReasoningEffort(
-      plugin,
-      { level: "high", persist: true },
-      toolContext,
-      "adjust_reasoning",
-    );
-
-    expect(client.session.promptAsync).toHaveBeenCalledWith(
-      expect.objectContaining({ body: expect.objectContaining({ variant: "high" }) }),
-    );
-  });
-
-  test("uses configured system prompt guidance", async () => {
-    const sessionID = "custom-system-prompt";
-    const { client } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never, {
-      systemPrompt: "Prefer the cheapest reasoning level that can safely complete the task.",
-    });
-    const system: string[] = [];
-
-    await plugin["experimental.chat.system.transform"]!(
-      {
-        sessionID,
-        model: { variants },
-      } as never,
-      { system },
-    );
-
-    expect(system).toHaveLength(1);
-    expect(system[0]).toContain(
-      "Prefer the cheapest reasoning level that can safely complete the task.",
-    );
-    expect(system[0]).not.toContain("You MUST manage reasoning effort actively");
-  });
-
-  test("ignores cached reasoning effort when it is invalid for the current model", async () => {
-    const sessionID = "stale-cached-variant";
-    const switchedModelVariants = {
-      low: {},
-      medium: {},
+  const subscribe = vi.fn((options?: { types?: readonly string[]; signal?: AbortSignal }) => {
+    const signal = options?.signal;
+    const onAbort = () => {
+      if (waiting) {
+        const current = waiting;
+        waiting = undefined;
+        const abortError = new Error("Aborted");
+        abortError.name = "AbortError";
+        current.reject(abortError);
+      }
     };
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-    const system: string[] = [];
+    signal?.addEventListener("abort", onAbort, { once: true });
 
-    await setReasoningEffort(plugin, { level: "high", persist: true }, toolContext);
-    await plugin["experimental.chat.system.transform"]!(
-      {
-        sessionID,
-        model: { variants: switchedModelVariants },
-      } as never,
-      { system },
-    );
-
-    expect(system[0]).toContain("Current reasoning effort level: medium.");
-    expect(system[0]).toContain("Valid reasoning effort levels for this session: low, medium.");
-    expect(system[0]).not.toContain("Current reasoning effort level: high.");
-  });
-
-  test("falls back to the newest agent variant when messages do not expose a model variant", async () => {
-    const sessionID = "newest-agent-fallback";
-    const { client } = createClient(sessionID, [
-      createAgentMessage("old-agent"),
-      createAgentMessage("new-agent"),
-    ]);
-    client.app.agents.mockResolvedValueOnce({
-      data: [
-        { name: "old-agent", variant: "high" },
-        { name: "new-agent", variant: "low" },
-      ],
-      error: undefined,
-    } as never);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-    const system: string[] = [];
-
-    await plugin["experimental.chat.system.transform"]!(
-      {
-        sessionID,
-        model: { variants },
-      } as never,
-      { system },
-    );
-
-    expect(system[0]).toContain("Current reasoning effort level: low.");
-  });
-
-  test("resets a temporary reasoning effort once and keeps the reset prompt ignored", async () => {
-    const sessionID = "temporary-reset";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-    await setReasoningEffort(plugin, { level: "low", persist: false }, toolContext);
-    await plugin.event!({
-      event: { type: "session.idle", properties: { sessionID } },
-    } as never);
-    await plugin.event!({
-      event: { type: "session.idle", properties: { sessionID } },
-    } as never);
-
-    expect(client.session.promptAsync).toHaveBeenCalledTimes(2);
-    const promptCalls = client.session.promptAsync.mock.calls as Array<Array<unknown>>;
-    const secondPrompt = promptCalls[1]?.[0];
-    expect(secondPrompt).toMatchObject({
-      body: {
-        agent: "agent",
-        model: { providerID: "provider", modelID: "model" },
-        variant: "medium",
-        parts: [{ ignored: true, synthetic: true }],
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<unknown>> {
+            if (signal?.aborted) {
+              const abortError = new Error("Aborted");
+              abortError.name = "AbortError";
+              return Promise.reject(abortError);
+            }
+            if (buffered.length > 0) {
+              return Promise.resolve({ value: buffered.shift(), done: false });
+            }
+            if (failure !== undefined) {
+              const err = failure;
+              failure = undefined;
+              return Promise.reject(err);
+            }
+            if (closed) {
+              return Promise.resolve({ value: undefined, done: true });
+            }
+            return new Promise((resolve, reject) => {
+              waiting = { resolve, reject };
+            });
+          },
+          return(): Promise<IteratorResult<unknown>> {
+            signal?.removeEventListener("abort", onAbort);
+            closed = true;
+            return Promise.resolve({ value: undefined, done: true });
+          },
+        };
       },
+    };
+  });
+
+  return { queue, subscribe };
+}
+
+function createMockContext(options?: {
+  pluginOptions?: Record<string, unknown>;
+  models?: Array<{
+    providerID: string;
+    id: string;
+    variants: Array<{ id: string }>;
+  }>;
+  sessionModel?: { providerID: string; id: string; variant?: string };
+}) {
+  const registeredTools: MockToolDefinition[] = [];
+  const hooks = new Map<string, AnyHook>();
+  const disposeFns: Array<ReturnType<typeof vi.fn>> = [];
+  const { queue, subscribe } = createEventQueue();
+
+  const models = options?.models ?? [
+    {
+      providerID: "openai",
+      id: "gpt-5",
+      variants: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+    },
+  ];
+
+  const ctx = {
+    options: options?.pluginOptions ?? {},
+    model: {
+      list: vi.fn(async () => ({
+        location: { id: "loc_1" },
+        data: models,
+      })),
+    },
+    session: {
+      get: vi.fn(async () => ({
+        id: "ses_1",
+        ...(options?.sessionModel ? { model: options.sessionModel } : {}),
+      })),
+      switchModel: vi.fn(async () => {}),
+      hook: vi.fn(async (name: string, callback: AnyHook) => {
+        hooks.set(name, callback);
+        const dispose = vi.fn(async () => {});
+        disposeFns.push(dispose);
+        return { dispose };
+      }),
+    },
+    tool: {
+      transform: vi.fn(
+        async (callback: (editor: { add: (tool: MockToolDefinition) => void }) => void) => {
+          callback({
+            add(tool) {
+              registeredTools.push(tool);
+            },
+          });
+          const dispose = vi.fn(async () => {});
+          disposeFns.push(dispose);
+          return { dispose };
+        },
+      ),
+    },
+    event: {
+      subscribe,
+    },
+  };
+
+  return { ctx, registeredTools, hooks, disposeFns, queue, subscribe };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
+  test("exports default Plugin definition with id opencode-adaptive-thinking", () => {
+    expect(AdaptiveThinkingPlugin.id).toBe("opencode-adaptive-thinking");
+    expect(typeof AdaptiveThinkingPlugin.setup).toBe("function");
+  });
+
+  test("logs and returns without registering hooks when configuration is invalid", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, registeredTools, hooks } = createMockContext({
+      pluginOptions: { enabled: "yes" },
     });
+
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    expect(cleanup).toBeUndefined();
+    expect(registeredTools).toHaveLength(0);
+    expect(hooks.size).toBe(0);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("[opencode-adaptive-thinking] Invalid plugin configuration:"),
+    );
   });
 
-  test("evicts oldest session state when the cache is full", async () => {
-    const oldest = await touchTemporarySession("lru-oldest");
+  test("returns without registering hooks when disabled", async () => {
+    const { ctx, registeredTools, hooks } = createMockContext({
+      pluginOptions: { enabled: false },
+    });
 
-    for (let i = 0; i < 500; i++) {
-      await touchTemporarySession(`lru-session-${i}`);
-    }
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
 
-    await oldest.plugin.event!({
-      event: { type: "session.idle", properties: { sessionID: "lru-oldest" } },
-    } as never);
-
-    expect(oldest.client.session.promptAsync).toHaveBeenCalledTimes(1);
+    expect(cleanup).toBeUndefined();
+    expect(registeredTools).toHaveLength(0);
+    expect(hooks.size).toBe(0);
   });
 
-  test("does not reset persisted reasoning effort on idle", async () => {
-    const sessionID = "persisted-effort";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-    await setReasoningEffort(plugin, { level: "high", persist: true }, toolContext);
-    await plugin.event!({
-      event: { type: "session.idle", properties: { sessionID } },
-    } as never);
-
-    expect(client.session.promptAsync).toHaveBeenCalledTimes(1);
-  });
-
-  test("rejects invalid reasoning effort levels before prompting", async () => {
-    const sessionID = "invalid-level";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-    const result = await setReasoningEffort(
-      plugin,
-      { level: "extreme", persist: true },
-      toolContext,
+  test("tracks primary models, applies Turn Override, injects Guidance, and clears on session.status idle & experimental.step first", async () => {
+    const { ctx, registeredTools, hooks, queue, subscribe } = createMockContext();
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+    expect(typeof cleanup).toBe("function");
+    expect(subscribe).toHaveBeenCalledWith(
+      expect.objectContaining({ types: ["session.status"], signal: expect.any(AbortSignal) }),
     );
 
-    expect(result).toContain("Invalid reasoning effort level");
-    expect(client.session.promptAsync).not.toHaveBeenCalled();
+    const tool = registeredTools[0]!;
+    expect(tool.name).toBe("set_reasoning_effort");
+
+    // Step 1: resolveModel tracks active model
+    const resolveEvent = {
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "primary",
+      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+    };
+    await hooks.get("experimental.model.resolve")!(resolveEvent);
+    expect(resolveEvent.model.variant).toBe("medium");
+
+    // Tool call does NOT read lazy context.signal getter
+    const signalGetter = vi.fn(() => new AbortController().signal);
+    const toolContext = {
+      sessionID: "ses_1",
+      get signal() {
+        return signalGetter();
+      },
+    };
+    const toolResult = await tool.execute({ level: "high", persist: false }, toolContext);
+    expect(toolResult).toEqual({ content: "Reasoning effort set to high" });
+    expect(signalGetter).not.toHaveBeenCalled();
+
+    // Next step in same turn: experimental.step(first: false) keeps override; model.resolve applies it
+    await hooks.get("experimental.step")!({ sessionID: "ses_1", first: false, messages: [] });
+    const nextResolve = {
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "primary",
+      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+    };
+    await hooks.get("experimental.model.resolve")!(nextResolve);
+    expect(nextResolve.model.variant).toBe("high");
+
+    // context hook injects Guidance with the overridden variant
+    const system = [{ type: "text", text: "Base prompt." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: nextResolve.model,
+      system,
+    });
+    expect(system).toHaveLength(2);
+    expect(system[1]?.text).toContain("Current reasoning effort level: high.");
+
+    // session.status idle clears Turn Override
+    queue.push({
+      type: "session.status",
+      data: { sessionID: "ses_1", status: { type: "idle" } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const afterIdleResolve = {
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "primary",
+      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+    };
+    await hooks.get("experimental.model.resolve")!(afterIdleResolve);
+    expect(afterIdleResolve.model.variant).toBe("medium");
+
+    // experimental.step(first: true) also clears Turn Override synchronously (belt-and-suspenders)
+    await tool.execute({ level: "low", persist: false }, toolContext);
+    await hooks.get("experimental.step")!({ sessionID: "ses_1", first: true, messages: [] });
+    const afterFirstStep = {
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "primary",
+      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+    };
+    await hooks.get("experimental.model.resolve")!(afterFirstStep);
+    expect(afterFirstStep.model.variant).toBe("medium");
+
+    await cleanup!();
   });
 
-  test("handles provider lookup failure without prompting", async () => {
-    const sessionID = "provider-lookup-failure";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    client.provider.list.mockResolvedValueOnce({
-      error: { data: { message: "provider unavailable" } },
-    } as never);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-    const result = await setReasoningEffort(plugin, { level: "high", persist: true }, toolContext);
-
-    expect(result).toContain("no valid reasoning effort levels");
-    expect(client.session.promptAsync).not.toHaveBeenCalled();
-    expect(client.app.log).toHaveBeenCalledWith({
-      body: expect.objectContaining({
-        level: "error",
-        message: expect.stringContaining("Failed to retrieve providers"),
-      }),
+  test("falls back to ctx.session.get on cache miss and fails closed when session has no model", async () => {
+    const withSessionModel = createMockContext({
+      sessionModel: { providerID: "openai", id: "gpt-5", variant: "medium" },
     });
+    const cleanup1 = await AdaptiveThinkingPlugin.setup(withSessionModel.ctx as never);
+
+    const ok = await withSessionModel.registeredTools[0]!.execute(
+      { level: "high", persist: true },
+      { sessionID: "ses_1" },
+    );
+    expect(ok).toEqual({ content: "Reasoning effort set to high" });
+    expect(withSessionModel.ctx.session.get).toHaveBeenCalledWith({ sessionID: "ses_1" });
+    expect(withSessionModel.ctx.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5", variant: "high" },
+    });
+    await cleanup1!();
+
+    const withoutSessionModel = createMockContext();
+    const cleanup2 = await AdaptiveThinkingPlugin.setup(withoutSessionModel.ctx as never);
+    const miss = await withoutSessionModel.registeredTools[0]!.execute(
+      { level: "high", persist: true },
+      { sessionID: "ses_missing" },
+    );
+    expect(miss).toEqual({
+      content: "Failed to set reasoning effort: no active model found for this session",
+    });
+    expect(withoutSessionModel.ctx.session.switchModel).not.toHaveBeenCalled();
+    await cleanup2!();
   });
 
-  test("retries a failed temporary reset and clears it after a later success", async () => {
-    const sessionID = "recoverable-reset-failure";
-    const { client, toolContext } = createClient(sessionID, [createMessage("medium")]);
-    client.session.promptAsync
-      .mockResolvedValueOnce({ error: undefined } as never)
-      .mockResolvedValueOnce({ error: { data: { message: "reset failed" } } } as never)
-      .mockResolvedValueOnce({ error: undefined } as never);
-    const plugin = await AdaptiveThinkingPlugin({ client } as never);
-
-    await setReasoningEffort(plugin, { level: "low", persist: false }, toolContext);
-    await plugin.event!({
-      event: { type: "session.idle", properties: { sessionID } },
-    } as never);
-    await plugin.event!({
-      event: { type: "session.idle", properties: { sessionID } },
-    } as never);
-    await plugin.event!({
-      event: { type: "session.idle", properties: { sessionID } },
-    } as never);
-
-    expect(client.session.promptAsync).toHaveBeenCalledTimes(3);
-    expect(client.app.log).toHaveBeenCalledWith({
-      body: expect.objectContaining({
-        level: "error",
-        message: expect.stringContaining("Failed to reset reasoning effort"),
-      }),
+  test("caches ctx.model.list() across steps and does not negative-cache transient failures", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, hooks } = createMockContext();
+    ctx.model.list.mockRejectedValueOnce(new Error("temporary outage")).mockResolvedValue({
+      location: { id: "loc_1" },
+      data: [
+        {
+          providerID: "openai",
+          id: "gpt-5",
+          variants: [{ id: "low" }, { id: "high" }],
+        },
+      ],
     });
+
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    const firstSystem = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: firstSystem,
+    });
+    expect(firstSystem).toHaveLength(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[opencode-adaptive-thinking] Failed to list models:",
+      expect.any(Error),
+    );
+
+    const secondSystem = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: secondSystem,
+    });
+    expect(secondSystem).toHaveLength(2);
+
+    const thirdSystem = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: thirdSystem,
+    });
+    expect(thirdSystem).toHaveLength(2);
+    // 1 failed call + 1 successful call cached for the 3rd call
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    await cleanup!();
+  });
+
+  test("disposes all registrations and aborts event subscription on cleanup", async () => {
+    const { ctx, disposeFns, subscribe } = createMockContext();
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    const subscribeSignal = subscribe.mock.calls[0]?.[0]?.signal as AbortSignal;
+    expect(subscribeSignal.aborted).toBe(false);
+    expect(disposeFns).toHaveLength(4);
+
+    await cleanup!();
+
+    expect(subscribeSignal.aborted).toBe(true);
+    for (const dispose of disposeFns) {
+      expect(dispose).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  test("deduplicates concurrent model.list() calls and handles unexpected event stream errors cleanly", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, hooks, queue } = createMockContext();
+    let resolveList: ((value: any) => void) | undefined;
+    ctx.model.list.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    const sys1 = [{ type: "text", text: "One." }];
+    const sys2 = [{ type: "text", text: "Two." }];
+    const p1 = hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: sys1,
+    });
+    const p2 = hooks.get("context")!({
+      sessionID: "ses_2",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: sys2,
+    });
+
+    expect(ctx.model.list).toHaveBeenCalledTimes(1);
+    resolveList!({
+      location: { id: "loc_1" },
+      data: [{ providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] }],
+    });
+    await Promise.all([p1, p2]);
+    expect(sys1).toHaveLength(2);
+    expect(sys2).toHaveLength(2);
+
+    queue.fail(new Error("bus dropped"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[opencode-adaptive-thinking] Event subscription failed:",
+      expect.any(Error),
+    );
+
+    await cleanup!();
   });
 });

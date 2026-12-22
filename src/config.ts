@@ -8,19 +8,25 @@ export const defaultSystemPrompt =
 
 export const configDefaults = {
   enabled: true,
-  quiet: false,
   toolName: "set_reasoning_effort",
   toolDescription: "Set your reasoning effort",
   systemPrompt: defaultSystemPrompt,
-};
+  mergeSystemPrompt: false,
+} as const;
 
 export const ConfigSchema = z
   .object({
     enabled: z.boolean().default(configDefaults.enabled),
-    quiet: z.boolean().default(configDefaults.quiet),
-    toolName: z.string().default(configDefaults.toolName),
+    toolName: z.string().trim().min(1).default(configDefaults.toolName),
     toolDescription: z.string().default(configDefaults.toolDescription),
     systemPrompt: z.string().default(configDefaults.systemPrompt),
+    mergeSystemPrompt: z.boolean().default(configDefaults.mergeSystemPrompt),
   })
   .optional()
   .default(configDefaults);
+
+export type AdaptiveThinkingConfig = z.output<typeof ConfigSchema>;
+
+export function parseConfig(options: unknown) {
+  return ConfigSchema.safeParse(options);
+}

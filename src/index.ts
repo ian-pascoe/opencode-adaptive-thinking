@@ -1,351 +1,271 @@
-import { tool, type Plugin } from "@opencode-ai/plugin";
-import type { Agent, Message, Model, Part, Provider } from "@opencode-ai/sdk/v2";
-import { ConfigSchema } from "./config.js";
-import type { OpencodeClient } from "@opencode-ai/sdk";
+import { Plugin, type Model } from "@opencode/plugin";
+import {
+  createAdaptiveThinking,
+  ToolInputSchema,
+  type AdaptiveThinkingHost,
+  type ModelIdentity,
+} from "./adaptive-thinking.js";
+import { parseConfig } from "./config.js";
 
-const z = tool.schema;
-const serviceName = "opencode-adaptive-thinking";
-const maxSessionStateSize = 500;
+const PLUGIN_ID = "opencode-adaptive-thinking";
+const LOG_PREFIX = `[${PLUGIN_ID}]`;
+const MAX_TRACKED_SESSIONS = 500;
+const VARIANT_REFRESH_COOLDOWN_MS = 30_000;
 
-type SessionState = {
-  currentVariant?: string;
-  persistedVariant?: string;
-  temporaryResetVariant?: string;
-  temporaryResetAgent?: string;
-  temporaryResetModel?: { providerID: string; modelID: string };
-};
-
-class SessionStateCache {
-  private readonly entries = new Map<string, SessionState>();
-
-  constructor(private readonly maxSize: number) {}
-
-  get(sessionID: string) {
-    const entry = this.entries.get(sessionID);
-    if (!entry) return;
-
-    this.entries.delete(sessionID);
-    this.entries.set(sessionID, entry);
-    return entry;
-  }
-
-  update(sessionID: string, update: (entry: SessionState) => void) {
-    const entry = this.get(sessionID) ?? {};
-    update(entry);
-    this.entries.set(sessionID, entry);
-
-    while (this.entries.size > this.maxSize) {
-      const oldestSessionID = this.entries.keys().next().value;
-      if (!oldestSessionID) break;
-      this.entries.delete(oldestSessionID);
-    }
-  }
+interface Disposable {
+  readonly dispose: () => Promise<void>;
 }
 
-const state = new SessionStateCache(maxSessionStateSize);
+function modelKey(model: ModelIdentity): string {
+  return `${model.providerID}\0${model.id}`;
+}
 
-type PromptAsyncOptions = Parameters<OpencodeClient["session"]["promptAsync"]>[0];
-type PromptAsyncBody = NonNullable<PromptAsyncOptions["body"]> & { variant: string };
-type ModelInfo = { providerID: string; modelID: string };
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
 
-export const AdaptiveThinkingPlugin: Plugin = async ({ client }, options) => {
-  const configParseResult = ConfigSchema.safeParse(options);
-  if (!configParseResult.success) {
-    const quiet =
-      typeof options === "object" && options !== null && "quiet" in options
-        ? options.quiet === true
-        : false;
-    if (!quiet) {
-      client.tui.showToast({
-        body: {
-          variant: "error",
-          message: "Invalid Adaptive Thinking plugin configuration, see logs for details",
-        },
-      });
+export const AdaptiveThinkingPlugin = Plugin.define({
+  id: PLUGIN_ID,
+  async setup(ctx) {
+    const parsedConfig = parseConfig(ctx.options);
+    if (!parsedConfig.success) {
+      console.error(`${LOG_PREFIX} Invalid plugin configuration: ${parsedConfig.error.message}`);
+      return;
     }
-    client.app.log({
-      body: {
-        service: serviceName,
-        level: "error",
-        message: `Invalid Adaptive Thinking plugin configuration: ${configParseResult.error.message}`,
-      },
-    });
-    return {};
-  }
 
-  const config = configParseResult.data;
-  if (!config.enabled) return {};
+    const config = parsedConfig.data;
+    if (!config.enabled) return;
 
-  const getModelVariants = (model: Model | undefined): string[] => {
-    const variants = model?.variants;
-    if (!variants) return [];
-    return Object.keys(variants);
-  };
-
-  const sendVariantPrompt = async (
-    sessionID: string,
-    variant: string,
-    text: string,
-    agent: string,
-    model?: ModelInfo,
-    ignored = true,
-  ) => {
-    const body: PromptAsyncBody = {
-      noReply: true,
-      parts: [
-        {
-          type: "text",
-          text,
-          synthetic: true,
-          ignored,
-        },
-      ],
-      agent,
-      variant,
+    const lastSeenModels = new Map<string, ModelIdentity>();
+    const trackModel = (sessionID: string, model: ModelIdentity): void => {
+      lastSeenModels.delete(sessionID);
+      lastSeenModels.set(sessionID, { providerID: model.providerID, id: model.id });
+      while (lastSeenModels.size > MAX_TRACKED_SESSIONS) {
+        const oldestKey = lastSeenModels.keys().next().value;
+        if (oldestKey === undefined) break;
+        lastSeenModels.delete(oldestKey);
+      }
     };
 
-    if (model) {
-      body.model = model;
-    }
+    const getTrackedModel = (sessionID: string): ModelIdentity | undefined => {
+      const model = lastSeenModels.get(sessionID);
+      if (!model) return undefined;
+      lastSeenModels.delete(sessionID);
+      lastSeenModels.set(sessionID, model);
+      return model;
+    };
 
-    return client.session.promptAsync({
-      path: { id: sessionID },
-      body,
-    });
-  };
+    const variantCache = new Map<string, readonly string[]>();
+    let catalogLoaded = false;
+    let lastRefreshAt = 0;
+    let inFlightRefresh: Promise<boolean> | undefined;
 
-  const resolveValidVariants = async (sessionID: string, model?: Model): Promise<string[]> => {
-    const inputModelVariants = getModelVariants(model);
-    if (inputModelVariants.length > 0) return inputModelVariants;
+    const refreshModelCatalog = async (): Promise<boolean> => {
+      if (inFlightRefresh) return inFlightRefresh;
 
-    const messagesResponse = await client.session.messages({
-      path: { id: sessionID },
-    });
-    if (messagesResponse.error) {
-      client.app.log({
-        body: {
-          service: serviceName,
-          level: "error",
-          message: `Failed to retrieve messages for session ${sessionID}: ${JSON.stringify(messagesResponse.error.data)}`,
-        },
-      });
-      return [];
-    }
-    const modelInfo = resolveLatestModelInfo(messagesResponse.data);
-    if (!modelInfo) return [];
+      inFlightRefresh = (async () => {
+        try {
+          const response = await ctx.model.list();
+          const nextEntries = new Map<string, readonly string[]>();
+          for (const model of response.data) {
+            nextEntries.set(
+              modelKey(model),
+              model.variants.map((variant) => variant.id),
+            );
+          }
+          variantCache.clear();
+          for (const [key, variants] of nextEntries) {
+            variantCache.set(key, variants);
+          }
+          catalogLoaded = true;
+          lastRefreshAt = Date.now();
+          return true;
+        } catch (error) {
+          console.error(`${LOG_PREFIX} Failed to list models:`, error);
+          return false;
+        } finally {
+          inFlightRefresh = undefined;
+        }
+      })();
 
-    const providers = await client.provider.list();
-    if (providers.error) {
-      client.app.log({
-        body: {
-          service: serviceName,
-          level: "error",
-          message: `Failed to retrieve providers for session ${sessionID}: ${JSON.stringify(providers.error)}`,
-        },
-      });
-      return [];
-    }
-    const provider = providers.data?.all.find((p) => p.id === modelInfo.providerID) as
-      | Provider
-      | undefined;
-    if (!provider) return [];
+      return inFlightRefresh;
+    };
 
-    return getModelVariants(provider.models[modelInfo.modelID] as Model | undefined);
-  };
+    const host: AdaptiveThinkingHost = {
+      async getSessionModel(sessionID) {
+        const tracked = getTrackedModel(sessionID);
+        if (tracked) return tracked;
 
-  const resolveLatestModelInfo = (
-    data: unknown,
-  ): { providerID: string; modelID: string } | undefined => {
-    const messages = data as Array<{ info: Message; parts: Array<Part> }>;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i]!;
-      if ("model" in message.info) {
-        const { providerID, modelID } = message.info.model;
-        if (providerID && modelID) {
-          return { providerID, modelID };
+        try {
+          const session = await ctx.session.get({ sessionID });
+          if (session.model) {
+            const ref: ModelIdentity = {
+              providerID: session.model.providerID,
+              id: session.model.id,
+            };
+            trackModel(sessionID, ref);
+            return ref;
+          }
+        } catch (error) {
+          console.error(`${LOG_PREFIX} Failed to retrieve session ${sessionID}:`, error);
+        }
+
+        return undefined;
+      },
+
+      async listModelVariants(model) {
+        const key = modelKey(model);
+        if (!catalogLoaded) {
+          await refreshModelCatalog();
+          return variantCache.get(key) ?? [];
+        }
+
+        const cached = variantCache.get(key);
+        if (cached !== undefined) return cached;
+
+        if (Date.now() - lastRefreshAt >= VARIANT_REFRESH_COOLDOWN_MS) {
+          await refreshModelCatalog();
+        }
+
+        return variantCache.get(key) ?? [];
+      },
+
+      async switchModel(sessionID, model) {
+        await ctx.session.switchModel({
+          sessionID,
+          model: {
+            providerID: model.providerID,
+            id: model.id,
+            variant: model.variant,
+          },
+        });
+      },
+
+      logError(message, error) {
+        if (error !== undefined) {
+          console.error(`${LOG_PREFIX} ${message}:`, error);
+        } else {
+          console.error(`${LOG_PREFIX} ${message}`);
+        }
+      },
+    };
+
+    const core = createAdaptiveThinking(config, host);
+    const disposables: Disposable[] = [];
+
+    const disposeRegistrations = async () => {
+      const results = await Promise.allSettled(
+        disposables.splice(0).map((registration) => registration.dispose()),
+      );
+      for (const result of results) {
+        if (result.status === "rejected") {
+          console.error(`${LOG_PREFIX} Failed to dispose registration:`, result.reason);
         }
       }
-    }
-    return;
-  };
+    };
 
-  const resolveCurrentVariant = async (sessionID: string): Promise<string | undefined> => {
-    const messagesResponse = await client.session.messages({
-      path: { id: sessionID },
-    });
-    if (messagesResponse.error) {
-      client.app.log({
-        body: {
-          service: serviceName,
-          level: "error",
-          message: `Failed to retrieve messages for session ${sessionID}: ${JSON.stringify(messagesResponse.error.data)}`,
-        },
-      });
-      return;
-    }
-    let agentName: string | undefined;
-    const messages = messagesResponse.data as Array<{ info: Message; parts: Array<Part> }>;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i]!;
-      if ("model" in message.info && message.info.model.variant) {
-        return message.info.model.variant;
-      }
-      agentName ??= message.info.agent;
-    }
+    try {
+      disposables.push(
+        await ctx.tool.transform((editor) => {
+          editor.add({
+            name: config.toolName,
+            description: config.toolDescription,
+            input: ToolInputSchema,
+            execute: async (input, context) => core.executeTool(input, context.sessionID),
+          });
+        }),
+      );
 
-    if (!agentName) return;
-
-    const agentsResponse = await client.app.agents();
-    if (agentsResponse.error) {
-      client.app.log({
-        body: {
-          service: serviceName,
-          level: "error",
-          message: `Failed to retrieve agents for session ${sessionID}: ${JSON.stringify(agentsResponse.error)}`,
-        },
-      });
-      return;
-    }
-    const agents = agentsResponse.data;
-    const agent = agents?.find((a) => a.name === agentName) as Agent | undefined;
-    return agent?.variant;
-  };
-
-  return {
-    tool: {
-      [config.toolName]: tool({
-        description: config.toolDescription,
-        args: {
-          level: z
-            .string()
-            .describe(
-              "The level of reasoning effort to apply. Higher levels may result in more accurate and thoughtful responses, but may also take more time and resources.",
-            ),
-          persist: z
-            .boolean()
-            .optional()
-            .default(false)
-            .describe(
-              "Whether to persist the setting for this session, otherwise it will only apply for the remainder of the current turn",
-            ),
-        },
-        execute: async ({ level, persist }, { sessionID, agent }) => {
-          const validVariants = await resolveValidVariants(sessionID);
-          if (validVariants.length === 0) {
-            return "Failed to set reasoning effort: no valid reasoning effort levels are available for this session";
+      disposables.push(
+        await ctx.session.hook("experimental.step", (event) => {
+          if (event.first) {
+            core.clearTurnOverride(event.sessionID);
           }
-          if (!validVariants.includes(level)) {
-            return `Invalid reasoning effort level: ${level}. Valid levels: ${validVariants.join(", ")}.`;
+        }),
+      );
+
+      disposables.push(
+        await ctx.session.hook("experimental.model.resolve", async (event) => {
+          if (event.kind === "primary") {
+            trackModel(event.sessionID, event.model);
           }
-
-          const sessionState = state.get(sessionID);
-          const resetVariant = persist
-            ? undefined
-            : (sessionState?.persistedVariant ?? (await resolveCurrentVariant(sessionID)));
-          const currentModel = resolveLatestModelInfo(
-            (await client.session.messages({ path: { id: sessionID } })).data,
-          );
-
-          const promptResponse = await sendVariantPrompt(
-            sessionID,
-            level,
-            `Reasoning effort set to ${level}`,
-            agent,
-            currentModel,
-          );
-          if (promptResponse.error) {
-            return `Failed to set reasoning effort: ${JSON.stringify(promptResponse.error.data)}`;
+          const override = await core.resolveModel(event);
+          if (override !== undefined) {
+            event.model = {
+              ...event.model,
+              variant: override as Model.VariantID,
+            };
           }
+        }),
+      );
 
-          state.update(sessionID, (entry) => {
-            entry.currentVariant = level;
-            if (persist) {
-              entry.persistedVariant = level;
-              delete entry.temporaryResetVariant;
-              delete entry.temporaryResetAgent;
-              delete entry.temporaryResetModel;
-            } else if (resetVariant && resetVariant !== level) {
-              entry.temporaryResetVariant = resetVariant;
-              entry.temporaryResetAgent = agent;
-              if (currentModel) {
-                entry.temporaryResetModel = currentModel;
-              } else {
-                delete entry.temporaryResetModel;
-              }
-            } else {
-              delete entry.temporaryResetVariant;
-              delete entry.temporaryResetAgent;
-              delete entry.temporaryResetModel;
+      disposables.push(
+        await ctx.session.hook("context", async (event) => {
+          trackModel(event.sessionID, event.model);
+          await core.applyGuidance(event.model, event.system);
+        }),
+      );
+    } catch (error) {
+      await disposeRegistrations();
+      core.dispose();
+      lastSeenModels.clear();
+      variantCache.clear();
+      throw error;
+    }
+
+    const controller = new AbortController();
+    const runEventLoop = async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["session.status"],
+          signal: controller.signal,
+        })) {
+          try {
+            if (event.data.status.type === "idle") {
+              core.clearTurnOverride(event.data.sessionID);
             }
-          });
-
-          return `Reasoning effort set to ${level}`;
-        },
-      }),
-    },
-    event: async ({ event }) => {
-      if (event.type === "session.idle") {
-        const sessionID = event.properties.sessionID;
-        const sessionState = state.get(sessionID);
-        const resetVariant = sessionState?.temporaryResetVariant;
-        const resetAgent = sessionState?.temporaryResetAgent;
-        const resetModel = sessionState?.temporaryResetModel;
-        if (!resetVariant || !resetAgent) return;
-
-        const promptResponse = await sendVariantPrompt(
-          sessionID,
-          resetVariant,
-          `Reasoning effort reset to ${resetVariant}.`,
-          resetAgent,
-          resetModel,
-        );
-        if (promptResponse.error) {
-          client.app.log({
-            body: {
-              service: serviceName,
-              level: "error",
-              message: `Failed to reset reasoning effort on session idle: ${JSON.stringify(promptResponse.error.data)}`,
-            },
-          });
+          } catch (error) {
+            console.error(`${LOG_PREFIX} Error handling session.status event:`, error);
+          }
+        }
+      } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) {
           return;
         }
-
-        state.update(sessionID, (entry) => {
-          entry.currentVariant = resetVariant;
-          delete entry.temporaryResetVariant;
-          delete entry.temporaryResetAgent;
-          delete entry.temporaryResetModel;
-        });
-        return;
+        console.error(`${LOG_PREFIX} Event subscription failed:`, error);
       }
-    },
-    "experimental.chat.system.transform": async ({ sessionID, model }, { system }) => {
-      if (!sessionID) return;
+    };
 
-      const variants = await resolveValidVariants(sessionID, model as Model);
-      if (variants.length === 0) return;
+    void runEventLoop();
 
-      const sessionState = state.get(sessionID);
-      const cachedVariant = sessionState?.currentVariant ?? sessionState?.persistedVariant;
-      let variant = cachedVariant && variants.includes(cachedVariant) ? cachedVariant : undefined;
-      if (!variant) {
-        const resolvedVariant = await resolveCurrentVariant(sessionID);
-        if (resolvedVariant && variants.includes(resolvedVariant)) {
-          variant = resolvedVariant;
-          state.update(sessionID, (entry) => {
-            entry.currentVariant = resolvedVariant;
-          });
-        }
-      }
+    return async () => {
+      controller.abort();
+      await disposeRegistrations();
+      core.dispose();
+      lastSeenModels.clear();
+      variantCache.clear();
+      catalogLoaded = false;
+      lastRefreshAt = 0;
+    };
+  },
+});
 
-      system.push(
-        config.systemPrompt.trim() +
-          " " +
-          (variant ? `Current reasoning effort level: ${variant}. ` : "") +
-          `Valid reasoning effort levels for this session: ${variants.join(", ")}. ` +
-          `To change your reasoning effort, use the \`${config.toolName}\` tool with one of the valid levels. ` +
-          "Only call it when the task complexity justifies changing levels.",
-      );
-    },
-  };
-};
+export default AdaptiveThinkingPlugin;
+
+export {
+  createAdaptiveThinking,
+  ToolInputSchema,
+  type AdaptiveThinkingHost,
+  type AdaptiveThinkingOptions,
+  type ModelIdentity,
+  type ModelRef,
+  type SystemPart,
+  type ToolInput,
+} from "./adaptive-thinking.js";
+export {
+  configDefaults,
+  ConfigSchema,
+  defaultSystemPrompt,
+  parseConfig,
+  type AdaptiveThinkingConfig,
+} from "./config.js";

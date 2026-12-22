@@ -17,13 +17,20 @@
     "README.md"
   ],
   "type": "module",
-  "main": "dist/index.js",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "publishConfig": {
     "access": "public",
     "provenance": true
   },
   "scripts": {
-    "build": "rolldown -c",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && rolldown -c && tsc -p tsconfig.build.json --emitDeclarationOnly",
     "build:watch": "rolldown -c -w",
     "changeset": "changeset",
     "format": "oxfmt",
@@ -39,6 +46,7 @@
     "version-packages": "changeset version"
   },
   "dependencies": {
+    "@opencode/plugin": "^2.6.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -52,10 +60,6 @@
     "rolldown": "^1.5.1",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
-  },
-  "peerDependencies": {
-    "@opencode-ai/plugin": ">=1",
-    "@opencode-ai/sdk": ">=1"
   },
   "packageManager": "pnpm@12.30.1"
 }

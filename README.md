@@ -10,54 +10,54 @@
 
 ## Overview
 
-`opencode-adaptive-thinking` is an OpenCode plugin that lets agents actively adjust model reasoning effort during a session.
+`opencode-adaptive-thinking` is an OpenCode v2 plugin that lets agents actively adjust model reasoning effort during a session.
 
 The plugin injects adaptive-thinking guidance into the system prompt and exposes a tool for switching to one of the current model's valid reasoning-effort variants.
 
 ## Requirements
 
-- OpenCode with plugin support compatible with `@opencode-ai/plugin` `^1.14.24`.
+- OpenCode v2 compatible with `@opencode/plugin` `^2.6.0`. (OpenCode v1 users should stay on `0.1.x`.)
 - A selected model that exposes reasoning-effort variants such as `none`, `low`, `medium`, `high`, or `xhigh`.
 
 ## Installation
 
-Add the package to your OpenCode config plugin list:
+Add the package to your OpenCode v2 config `plugins` list:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-adaptive-thinking"]
+  "plugins": ["opencode-adaptive-thinking"]
 }
 ```
 
-To customize behavior, use the tuple form shown in the configuration example below.
+To customize behavior, use the `{ "package", "options" }` object form shown below.
 
 ## Configuration
 
 The plugin accepts these optional settings:
 
 - `enabled`: enable or disable the plugin without removing it from config. Defaults to `true`.
-- `quiet`: suppress toast notifications for configuration errors. Defaults to `false`.
-- `toolName`: name of the reasoning-effort tool exposed to agents. Defaults to `set_reasoning_effort`.
+- `toolName`: name of the reasoning-effort tool exposed to agents (must be non-empty). Defaults to `set_reasoning_effort`.
 - `toolDescription`: description for the reasoning-effort tool. Defaults to `Set your reasoning effort`.
 - `systemPrompt`: custom adaptive-thinking guidance injected into the system prompt.
+- `mergeSystemPrompt`: merge guidance into the first existing `SystemPart` (`system[0]`, preserving its `cache` and `metadata`) instead of appending a separate `SystemPart`. Defaults to `false` to preserve prompt caching on providers like Anthropic while OpenCode v2 already joins non-cached parts on OpenAI-compatible routes; enable this for strict cached gateways that reject multi-part system arrays.
 
 ### Example
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    [
-      "opencode-adaptive-thinking",
-      {
+  "plugins": [
+    {
+      "package": "opencode-adaptive-thinking",
+      "options": {
         "enabled": true,
-        "quiet": false,
         "toolName": "set_reasoning_effort",
         "toolDescription": "Set your reasoning effort",
+        "mergeSystemPrompt": false,
         "systemPrompt": "Actively choose the lowest reasoning effort that can safely complete the task. Raise effort for ambiguity, debugging, risky changes, or multi-step synthesis."
       }
-    ]
+    }
   ]
 }
 ```
@@ -67,7 +67,7 @@ The plugin accepts these optional settings:
 Agents receive system guidance to actively choose the lowest reasoning effort that can safely complete the task. The plugin also exposes the configured tool, `set_reasoning_effort` by default, with these arguments:
 
 - `level`: one of the valid reasoning-effort variants for the current model.
-- `persist`: when `true`, keep the selected effort for the session. When `false` or omitted, apply it temporarily and reset to the previous effort after `session.idle`.
+- `persist`: when `true`, persist the selected variant on the session via OpenCode (`switchModel`) and clear any active turn override. When `false` or omitted, apply a turn-scoped override to subsequent primary requests in the current turn and clear it when the session returns to idle.
 
 Example temporary change:
 
@@ -87,7 +87,7 @@ Example persisted change:
 }
 ```
 
-The system prompt lists the valid levels for the current session. Cached session state is only used when it is still valid for the current model, so switching models will not advertise or reuse an invalid effort level.
+By default, guidance is appended as its own `SystemPart` so the base system prompt remains cache-stable when reasoning effort changes; set `mergeSystemPrompt: true` if your provider rejects multi-part system blocks. Turn overrides only apply to primary requests (`kind === "primary"`) and are automatically cleared if the session switches to a model that does not support the overridden variant.
 
 ## Troubleshooting
 
@@ -95,7 +95,7 @@ If the tool returns `no valid reasoning effort levels are available for this ses
 
 If the tool returns `Invalid reasoning effort level`, use one of the levels listed in the system prompt for the current session.
 
-If configuration errors appear, check the plugin options against the documented keys and value types. Set `quiet` to `true` to suppress configuration error toasts while still writing details to the OpenCode logs.
+If configuration errors appear in the OpenCode server logs, check the plugin options against the documented keys and value types. Invalid configuration disables the plugin safely without blocking startup.
 
 ## Development
 
