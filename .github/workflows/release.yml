@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -61,11 +61,12 @@ jobs:
           echo "title=chore(release): v${version}" >> "$GITHUB_OUTPUT"
 
       - name: Create release pull request or publish
-        uses: changesets/action@v1
+        uses: changesets/action@v2
         with:
-          title: ${{ steps.release-pr.outputs.title }}
-          commit: ${{ steps.release-pr.outputs.title }}
-          version: pnpm run version-packages
-          publish: pnpm run release
+          pr-title: ${{ steps.release-pr.outputs.title }}
+          commit-message: ${{ steps.release-pr.outputs.title }}
+          version-script: pnpm run version-packages
+          publish-script: pnpm run release
+          github-token: ${{ secrets.GITHUB_TOKEN }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

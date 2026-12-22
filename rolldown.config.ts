@@ -7,4 +7,5 @@ export default defineConfig({
     format: "esm",
   },
   platform: "node",
+  external: [/^@opencode\/plugin(\/|$)/, /^zod(\/|$)/],
 });
