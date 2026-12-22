@@ -56,7 +56,7 @@ describe("createAdaptiveThinking", () => {
     expect(host.switchModel).not.toHaveBeenCalled();
 
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -65,7 +65,7 @@ describe("createAdaptiveThinking", () => {
 
     for (const kind of ["compaction", "title", "generate"] as const) {
       await expect(
-        core.resolveModel({
+        core.resolveTurnOverride({
           sessionID: "ses_1",
           kind,
           model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -81,7 +81,7 @@ describe("createAdaptiveThinking", () => {
     await core.executeTool({ level: "low", persist: false }, "ses_1");
     await core.executeTool({ level: "low", persist: false }, "ses_1");
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -90,7 +90,7 @@ describe("createAdaptiveThinking", () => {
 
     await core.executeTool({ level: "high", persist: false }, "ses_1");
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -99,7 +99,7 @@ describe("createAdaptiveThinking", () => {
 
     core.clearTurnOverride("ses_1");
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -121,7 +121,7 @@ describe("createAdaptiveThinking", () => {
       variant: "high",
     });
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "high" },
@@ -148,7 +148,7 @@ describe("createAdaptiveThinking", () => {
       expect.any(Error),
     );
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -167,7 +167,7 @@ describe("createAdaptiveThinking", () => {
     await core.executeTool({ level: "xhigh", persist: false }, "ses_1");
 
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { providerID: "openai", id: "gpt-5-mini", variant: "medium" },
@@ -176,7 +176,7 @@ describe("createAdaptiveThinking", () => {
 
     // Even if switching back to gpt-5 later in the turn, the stale override was cleared.
     await expect(
-      core.resolveModel({
+      core.resolveTurnOverride({
         sessionID: "ses_1",
         kind: "primary",
         model: { ...DEFAULT_MODEL, variant: "medium" },
@@ -191,17 +191,17 @@ describe("createAdaptiveThinking", () => {
     await core.executeTool({ level: "low", persist: false }, "ses_1");
     await core.executeTool({ level: "medium", persist: false }, "ses_2");
     // Touch ses_1 so ses_2 becomes oldest
-    await core.resolveModel({ sessionID: "ses_1", kind: "primary", model: DEFAULT_MODEL });
+    await core.resolveTurnOverride({ sessionID: "ses_1", kind: "primary", model: DEFAULT_MODEL });
     await core.executeTool({ level: "high", persist: false }, "ses_3");
 
     await expect(
-      core.resolveModel({ sessionID: "ses_2", kind: "primary", model: DEFAULT_MODEL }),
+      core.resolveTurnOverride({ sessionID: "ses_2", kind: "primary", model: DEFAULT_MODEL }),
     ).resolves.toBeUndefined();
     await expect(
-      core.resolveModel({ sessionID: "ses_1", kind: "primary", model: DEFAULT_MODEL }),
+      core.resolveTurnOverride({ sessionID: "ses_1", kind: "primary", model: DEFAULT_MODEL }),
     ).resolves.toBe("low");
     await expect(
-      core.resolveModel({ sessionID: "ses_3", kind: "primary", model: DEFAULT_MODEL }),
+      core.resolveTurnOverride({ sessionID: "ses_3", kind: "primary", model: DEFAULT_MODEL }),
     ).resolves.toBe("high");
   });
 
@@ -331,5 +331,31 @@ describe("createAdaptiveThinking", () => {
     const untouched: SystemPart[] = [{ type: "text", text: "Base." }];
     await noVariantsCore.applyGuidance(DEFAULT_MODEL, untouched);
     expect(untouched).toEqual([{ type: "text", text: "Base." }]);
+  });
+
+  test("formats empty-message Errors and non-JSON thrown values cleanly on switchModel failure", async () => {
+    const emptyErrHost = createHost({
+      switchModel: vi.fn(async () => {
+        throw new TypeError();
+      }),
+    });
+    const emptyErrCore = createAdaptiveThinking(createConfig(), emptyErrHost);
+    await expect(
+      emptyErrCore.executeTool({ level: "high", persist: true }, "ses_1"),
+    ).resolves.toEqual({
+      content: "Failed to set reasoning effort: TypeError",
+    });
+
+    const symbolErrHost = createHost({
+      switchModel: vi.fn(async () => {
+        throw Symbol("boom");
+      }),
+    });
+    const symbolErrCore = createAdaptiveThinking(createConfig(), symbolErrHost);
+    await expect(
+      symbolErrCore.executeTool({ level: "high", persist: true }, "ses_1"),
+    ).resolves.toEqual({
+      content: "Failed to set reasoning effort: Symbol(boom)",
+    });
   });
 });

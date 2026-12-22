@@ -1,7 +1,10 @@
 import * as z from "zod/v4";
 import type { AdaptiveThinkingConfig } from "./config.js";
+import { LruCache } from "./lru-cache.js";
 
 const DEFAULT_MAX_TURN_OVERRIDES = 500;
+
+export type RequestKind = "primary" | "compaction" | "title" | "generate";
 
 export interface ModelIdentity {
   readonly providerID: string;
@@ -46,54 +49,22 @@ export const ToolInputSchema = z.object({
     ),
 });
 
-export type ToolInput = z.output<typeof ToolInputSchema>;
-
-class LruCache<K, V> {
-  private readonly entries = new Map<K, V>();
-
-  constructor(private readonly maxSize: number) {}
-
-  get(key: K): V | undefined {
-    const value = this.entries.get(key);
-    if (value === undefined) return undefined;
-
-    this.entries.delete(key);
-    this.entries.set(key, value);
-    return value;
-  }
-
-  set(key: K, value: V): void {
-    this.entries.delete(key);
-    this.entries.set(key, value);
-
-    while (this.entries.size > this.maxSize) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.entries.delete(oldestKey);
-    }
-  }
-
-  delete(key: K): void {
-    this.entries.delete(key);
-  }
-
-  clear(): void {
-    this.entries.clear();
-  }
-}
-
 function formatErrorMessage(error: unknown): string {
-  if (error instanceof Error && error.message.length > 0) {
-    return error.message;
+  if (error instanceof Error) {
+    return error.message.length > 0 ? error.message : error.name;
   }
   if (typeof error === "string" && error.length > 0) {
     return error;
   }
   try {
-    return JSON.stringify(error);
+    const serialized = JSON.stringify(error);
+    if (serialized !== undefined) {
+      return serialized;
+    }
   } catch {
-    return String(error);
+    // Fall through to String(error)
   }
+  return String(error);
 }
 
 export function createAdaptiveThinking(
@@ -122,9 +93,9 @@ export function createAdaptiveThinking(
   };
 
   return {
-    async resolveModel(event: {
+    async resolveTurnOverride(event: {
       readonly sessionID: string;
-      readonly kind: string;
+      readonly kind: RequestKind;
       readonly model: ModelRef;
     }): Promise<string | undefined> {
       if (event.kind !== "primary") return undefined;

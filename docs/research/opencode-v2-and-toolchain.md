@@ -7,7 +7,7 @@ Research date: 2026-12-22. All claims cite primary sources directly (`anomalyco/
 ## Executive Summary — Key Surprises & Contradictions
 
 1. **`session.status` uses `data`, not `properties`.** In OpenCode `v2.6.7`, event envelopes wrap the payload in `event.data` (`{ id, created, metadata?, type: "session.status", location?, data: { sessionID, status } }`).
-2. **`.opencode/opencode.jsonc` local dev syntax: neither `"."` nor `"file://."` works.** Only `"file://..."` (with valid host/absolute path), `"./..."`, `"../..."`, or an absolute path are treated as local paths. `"."` stays a literal non-absolute spec (treated as an npm package), `"file://."` throws `ERR_INVALID_FILE_URL_HOST`, and the current repo's v1 `"plugin": ["opencode-adaptive-thinking@file://."]` uses the old singular key and an invalid spec. Use `"plugins": ["./"]`.
+2. **`.opencode/opencode.jsonc` local dev syntax: neither `"."` nor `"file://."` works.** Only `"file://..."` (with valid host/absolute path), `"./..."`, `"../..."`, or an absolute path are treated as local paths. `"."` stays a literal non-absolute spec (treated as an npm package), `"file://."` throws `ERR_INVALID_FILE_URL_HOST`, and the current repo's v1 `"plugin": ["opencode-adaptive-thinking@file://."]` uses the old singular key and an invalid spec. Use `"plugins": ["../"]` inside `.opencode/opencode.jsonc` (resolved relative to `.opencode/`).
 3. **`ctx.session.get` does not guarantee an active `model`; `ctx.session.context` returns messages, not a model.** Before the first `switchModel`, `Session.Info.model` is optional (`undefined` if the model comes from the agent default, last step history, or fallback). `ctx.session.context` returns `Array<SessionMessageInfo>`.
 4. **`ctx.model` has no `.get()` method on `ModelDomain`.** Only `list()`, `default()`, `reload()`, and `transform()` exist on `ctx.model` (`editor.get(providerID, modelID)` only exists inside `ctx.model.transform`). Also, `ctx.model.list()` returns `{ location, data: Array<ModelInfo> }`, unlike `ctx.session.get()` which unwraps `.data`.
 5. **`ctx.event.subscribe` returns a synchronous `AsyncIterable`**, not a `Promise<AsyncIterable>`, and `ctx` exposes **no `AbortSignal`**. However, returning a sync/async cleanup function from `setup(ctx)` is supported, and the adapter also auto-closes open event iterators on unload.
@@ -419,7 +419,7 @@ interface Result<Output = ...> {
      - **`"."` is INVALID:** does not start with `"./"` or `"../"`, so it remains `"."` (treated as a non-absolute npm spec).
      - **`"file://."` is INVALID:** `fileURLToPath("file://.")` throws `ERR_INVALID_FILE_URL_HOST: File URL host must be "localhost" or empty`.
      - **Note on relative base directory:** `directory` is `path.dirname(entry.path)` — for `.opencode/opencode.jsonc`, that is `<repo>/.opencode/`, **not** the repo root! So referencing the repo root from `.opencode/opencode.jsonc` requires **`"../"`** (whereas from a root `opencode.jsonc`, it would be `"./"`).
-     - Current repo file [`.opencode/opencode.jsonc`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/.opencode/opencode.jsonc) uses the v1 `"plugin"` key and `"opencode-adaptive-thinking@file://."`, both invalid in v2.6.7.
+     - Current repo file [`.opencode/opencode.jsonc`](../../.opencode/opencode.jsonc) uses the v1 `"plugin"` key and `"opencode-adaptive-thinking@file://."`, both invalid in v2.6.7.
 
 ---
 
@@ -433,7 +433,7 @@ interface Result<Output = ...> {
   - [Announcing TypeScript 7.0](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/)
   - [microsoft/TypeScript `v7.1.2` `tsc/internal/module/resolver.go`](https://github.com/microsoft/TypeScript/blob/v7.1.2/tsc/internal/module/resolver.go#L660-L717)
 - **CLI binary name:** `"bin": { "tsc": "bin/tsc" }` (**not `tsgo`**). `package.json` `"typecheck": "tsgo --noEmit"` must change to `"tsc --noEmit"`. Native binaries ship via `@typescript/typescript-<os>-<arch>@7.1.2` optionalDependencies (no separate `@typescript/native-preview` package or `minimumReleaseAgeExclude` entries needed once resolved normally).
-- **`tsconfig.json` flags** (compared to current [`tsconfig.json`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/tsconfig.json)):
+- **`tsconfig.json` flags** (compared to current [`tsconfig.json`](../../tsconfig.json)):
   - `esModuleInterop: true`: marked `"deprecated": true` (`"This compiler option is deprecated."`) with `"default": true` in `tsconfig.schema.json`. Per the TS 7.0 announcement, `esModuleInterop` and `allowSyntheticDefaultImports` **cannot be set to `false`**. Omit `esModuleInterop: true` to stay clean.
   - `types: ["@types/node"]` vs `["node"]`: The official TS 7.0 announcement documents `"types": ["node"]` (explicit package names under `@types/`). In `resolver.go:686-717`, primary lookup in `node_modules/@types/` mangles `"@types/node"` to `types__node` (misses), and only succeeds if **secondary lookup** (`loadModuleFromNearestNodeModulesDirectory(false)`) runs (skipped when custom `typeRoots` are set). Switch to `"types": ["node"]`.
   - `jsx: "preserve"`: valid enum value in `tsconfig.schema.json` with no deprecation marker.
@@ -447,7 +447,7 @@ interface Result<Output = ...> {
   - [pnpm `docs/settings.md`](https://github.com/pnpm/pnpm.io/blob/main/docs/settings.md) (`### minimumReleaseAgeExclude`)
   - [pnpm `v12.0.0` release notes](https://github.com/pnpm/pnpm/releases/tag/v12.0.0)
   - [pnpm/action-setup releases (`v5.0.0`, `v6.0.0`, `v6.1.0`, `v6.1.1`)](https://github.com/pnpm/action-setup/releases)
-- **`allowBuilds`:** Still valid in pnpm 12 (`allowBuilds` maps package matchers to `true`/`false`). Current [`pnpm-workspace.yaml`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/pnpm-workspace.yaml) also has `minimumReleaseAgeExclude`, which remains valid in pnpm 12 (the `@typescript/native-preview*` exclusions can be removed once migrating off `@typescript/native-preview`).
+- **`allowBuilds`:** Still valid in pnpm 12 (`allowBuilds` maps package matchers to `true`/`false`). Current [`pnpm-workspace.yaml`](../../pnpm-workspace.yaml) also has `minimumReleaseAgeExclude`, which remains valid in pnpm 12 (the `@typescript/native-preview*` exclusions can be removed once migrating off `@typescript/native-preview`).
 - **Breaking pnpm 12 note:** Unknown keys in `pnpm-workspace.yaml` now fail with `ERR_PNPM_UNRECOGNIZED_WORKSPACE_SETTINGS` when the running pnpm satisfies the project's pinned version.
 - **`pnpm/action-setup` & Node 24:**
   - `pnpm/action-setup@v4` runs on **`node20`** and predates pnpm v11/v12 support.
@@ -473,7 +473,7 @@ interface Result<Output = ...> {
 - **`changesets/action` compatibility:**
   - `changesets/action@v1` is **for Changesets CLI v2**.
   - **`changesets/action@v2` (latest: `v2.2.0`, runs on `node24`)** validates that projects use Changesets CLI v3 and directs v2 users back to `@v1`.
-  - **Required input renames in [`.github/workflows/release.yml`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/.github/workflows/release.yml):**
+  - **Required input renames in [`.github/workflows/release.yml`](../../.github/workflows/release.yml):**
     - `title` -> `pr-title`
     - `commit` -> `commit-message`
     - `version` -> `version-script`
@@ -512,7 +512,7 @@ interface Result<Output = ...> {
   - npm tarballs: `oxfmt-0.84.0.tgz` and `oxlint-1.99.0.tgz` (`package/configuration_schema.json`)
   - [`oxc-project/oxc` `oxfmt_v0.84.0` `apps/oxfmt/src/cli/command.rs:190-196`](https://github.com/oxc-project/oxc/blob/oxfmt_v0.84.0/apps/oxfmt/src/cli/command.rs#L190-L196)
   - [`oxc-project/oxc` `oxlint_v1.99.0` `apps/oxlint/src/command/mod.rs:26-29,67-71`](https://github.com/oxc-project/oxc/blob/oxlint_v1.99.0/apps/oxlint/src/command/mod.rs#L26-L29)
-- **Schema paths:** Both tarballs still ship `package/configuration_schema.json` at the exact paths referenced in [`.oxfmtrc.json`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/.oxfmtrc.json) (`./node_modules/oxfmt/configuration_schema.json`) and [`.oxlintrc.json`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/.oxlintrc.json) (`./node_modules/oxlint/configuration_schema.json`).
+- **Schema paths:** Both tarballs still ship `package/configuration_schema.json` at the exact paths referenced in [`.oxfmtrc.json`](../../.oxfmtrc.json) (`./node_modules/oxfmt/configuration_schema.json`) and [`.oxlintrc.json`](../../.oxlintrc.json) (`./node_modules/oxlint/configuration_schema.json`).
 - **`ignorePatterns`:** Still supported in both schemas with gitignore-style matching rooted at the config file directory (patterns containing `..` are rejected). Existing `[".brv/**", ".changeset/**"]` is valid in both.
 - **Current `.oxlintrc.json` fields (`plugins: ["typescript", "unicorn", "oxc"]`, `categories: { correctness: "error" }`, `rules: {}`, `env: { builtin: true }`):** All valid in `oxlint@1.99.0` schema.
-- **`--no-error-on-unmatched-pattern` CLI flag:** Confirmed present in **both** `oxfmt_v0.84.0` (`RuntimeOptions.no_error_on_unmatched_pattern`) and `oxlint_v1.99.0` (`MiscOptions.no_error_on_unmatched_pattern`), so [`.lintstagedrc.json`](/Users/ianpascoe/.worktrees/opencode-adaptive-thinking/t3-d85cc3d0-ce645aa104224488/.lintstagedrc.json) remains compatible without changes.
+- **`--no-error-on-unmatched-pattern` CLI flag:** Confirmed present in **both** `oxfmt_v0.84.0` (`RuntimeOptions.no_error_on_unmatched_pattern`) and `oxlint_v1.99.0` (`MiscOptions.no_error_on_unmatched_pattern`), so [`.lintstagedrc.json`](../../.lintstagedrc.json) remains compatible without changes.

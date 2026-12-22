@@ -435,4 +435,186 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
 
     await cleanup!();
   });
+
+  test("retries pre-settlement empty model.list(), throttles unknown-model refresh to 30s, and ignores non-primary model tracking", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const { ctx, hooks, registeredTools } = createMockContext();
+    ctx.model.list
+      .mockResolvedValueOnce({ location: { id: "loc_1" }, data: [] })
+      .mockResolvedValueOnce({
+        location: { id: "loc_1" },
+        data: [{ providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] }],
+      })
+      .mockResolvedValueOnce({
+        location: { id: "loc_1" },
+        data: [
+          { providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] },
+          {
+            providerID: "anthropic",
+            id: "claude-sonnet",
+            variants: [{ id: "medium" }, { id: "high" }],
+          },
+        ],
+      });
+
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    // Pre-settlement empty list is NOT cached
+    const sysEmpty = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: sysEmpty,
+    });
+    expect(sysEmpty).toHaveLength(1);
+
+    // Next call retries immediately and populates cache
+    const sysPopulated = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "openai", id: "gpt-5" },
+      system: sysPopulated,
+    });
+    expect(sysPopulated).toHaveLength(2);
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    // Unknown model inside 30s cooldown does NOT re-fetch
+    now += 10_000;
+    const sysCooldown = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "anthropic", id: "claude-sonnet" },
+      system: sysCooldown,
+    });
+    expect(sysCooldown).toHaveLength(1);
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    // Unknown model after 30s cooldown refreshes catalog
+    now += 25_000;
+    const sysRefreshed = [{ type: "text", text: "Base." }];
+    await hooks.get("context")!({
+      sessionID: "ses_1",
+      model: { providerID: "anthropic", id: "claude-sonnet" },
+      system: sysRefreshed,
+    });
+    expect(sysRefreshed).toHaveLength(2);
+    expect(ctx.model.list).toHaveBeenCalledTimes(3);
+
+    // Non-primary resolve does NOT overwrite lastSeenModels
+    await hooks.get("experimental.model.resolve")!({
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "title",
+      model: { providerID: "openai", id: "gpt-5" },
+    });
+    const res = await registeredTools[0]!.execute(
+      { level: "high", persist: true },
+      { sessionID: "ses_1" },
+    );
+    expect(res).toEqual({ content: "Reasoning effort set to high" });
+    expect(ctx.session.switchModel).toHaveBeenCalledWith({
+      sessionID: "ses_1",
+      model: { providerID: "anthropic", id: "claude-sonnet", variant: "high" },
+    });
+
+    await cleanup!();
+  });
+
+  test("handles session.get errors, non-idle status events, unexpected upstream AbortErrors, and resilient teardown", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, hooks, registeredTools, disposeFns, queue } = createMockContext();
+    ctx.session.get.mockRejectedValueOnce(new Error("session store unavailable"));
+
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    // session.get throw logs and fails closed
+    const miss = await registeredTools[0]!.execute(
+      { level: "high", persist: false },
+      { sessionID: "ses_err" },
+    );
+    expect(miss).toEqual({
+      content: "Failed to set reasoning effort: no active model found for this session",
+    });
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[opencode-adaptive-thinking] Failed to retrieve session ses_err:",
+      expect.any(Error),
+    );
+
+    // busy/retry status events do NOT clear Turn Override
+    await hooks.get("experimental.model.resolve")!({
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "primary",
+      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+    });
+    await registeredTools[0]!.execute({ level: "low", persist: false }, { sessionID: "ses_1" });
+    queue.push({ type: "session.status", data: { sessionID: "ses_1", status: { type: "busy" } } });
+    queue.push({
+      type: "session.status",
+      data: { sessionID: "ses_1", status: { type: "retry", attempt: 1, message: "r", next: 1 } },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const resolveAfterBusy = {
+      sessionID: "ses_1",
+      agent: "build",
+      kind: "primary",
+      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+    };
+    await hooks.get("experimental.model.resolve")!(resolveAfterBusy);
+    expect(resolveAfterBusy.model.variant).toBe("low");
+
+    // Unexpected upstream AbortError while plugin is active IS logged
+    const upstreamAbort = new Error("upstream aborted");
+    upstreamAbort.name = "AbortError";
+    queue.fail(upstreamAbort);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[opencode-adaptive-thinking] Event subscription failed:",
+      upstreamAbort,
+    );
+
+    // Teardown survives both synchronous throw and async rejection in dispose()
+    disposeFns[0]!.mockImplementationOnce(() => {
+      throw new Error("sync dispose boom");
+    });
+    disposeFns[1]!.mockRejectedValueOnce(new Error("async dispose boom"));
+    await cleanup!();
+    expect(disposeFns[2]).toHaveBeenCalledTimes(1);
+    expect(disposeFns[3]).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[opencode-adaptive-thinking] Failed to dispose registration:",
+      expect.any(Error),
+    );
+  });
+
+  test("disposes partial registrations when setup fails mid-way without masking the setup error", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, disposeFns } = createMockContext();
+    let hookCalls = 0;
+    ctx.session.hook.mockImplementation(async () => {
+      hookCalls += 1;
+      if (hookCalls === 2) {
+        throw new Error("hook registration failed");
+      }
+      const dispose = vi.fn(() => {
+        throw new Error("sync teardown failure");
+      });
+      disposeFns.push(dispose);
+      return { dispose };
+    });
+
+    await expect(AdaptiveThinkingPlugin.setup(ctx as never)).rejects.toThrow(
+      "hook registration failed",
+    );
+    expect(disposeFns).toHaveLength(2);
+    expect(disposeFns[0]).toHaveBeenCalledTimes(1);
+    expect(disposeFns[1]).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      "[opencode-adaptive-thinking] Failed to dispose registration:",
+      expect.any(Error),
+    );
+  });
 });

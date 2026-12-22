@@ -6,6 +6,7 @@ import {
   type ModelIdentity,
 } from "./adaptive-thinking.js";
 import { parseConfig } from "./config.js";
+import { LruCache } from "./lru-cache.js";
 
 const PLUGIN_ID = "opencode-adaptive-thinking";
 const LOG_PREFIX = `[${PLUGIN_ID}]`;
@@ -20,8 +21,12 @@ function modelKey(model: ModelIdentity): string {
   return `${model.providerID}\0${model.id}`;
 }
 
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && error.name === "AbortError";
+function logError(message: string, error?: unknown): void {
+  if (error !== undefined) {
+    console.error(`${LOG_PREFIX} ${message}:`, error);
+  } else {
+    console.error(`${LOG_PREFIX} ${message}`);
+  }
 }
 
 export const AdaptiveThinkingPlugin = Plugin.define({
@@ -29,43 +34,32 @@ export const AdaptiveThinkingPlugin = Plugin.define({
   async setup(ctx) {
     const parsedConfig = parseConfig(ctx.options);
     if (!parsedConfig.success) {
-      console.error(`${LOG_PREFIX} Invalid plugin configuration: ${parsedConfig.error.message}`);
+      logError(`Invalid plugin configuration: ${parsedConfig.error.message}`);
       return;
     }
 
     const config = parsedConfig.data;
     if (!config.enabled) return;
 
-    const lastSeenModels = new Map<string, ModelIdentity>();
+    const lastSeenModels = new LruCache<string, ModelIdentity>(MAX_TRACKED_SESSIONS);
     const trackModel = (sessionID: string, model: ModelIdentity): void => {
-      lastSeenModels.delete(sessionID);
       lastSeenModels.set(sessionID, { providerID: model.providerID, id: model.id });
-      while (lastSeenModels.size > MAX_TRACKED_SESSIONS) {
-        const oldestKey = lastSeenModels.keys().next().value;
-        if (oldestKey === undefined) break;
-        lastSeenModels.delete(oldestKey);
-      }
-    };
-
-    const getTrackedModel = (sessionID: string): ModelIdentity | undefined => {
-      const model = lastSeenModels.get(sessionID);
-      if (!model) return undefined;
-      lastSeenModels.delete(sessionID);
-      lastSeenModels.set(sessionID, model);
-      return model;
     };
 
     const variantCache = new Map<string, readonly string[]>();
     let catalogLoaded = false;
     let lastRefreshAt = 0;
-    let inFlightRefresh: Promise<boolean> | undefined;
+    let inFlightRefresh: Promise<void> | undefined;
 
-    const refreshModelCatalog = async (): Promise<boolean> => {
+    const refreshModelCatalog = async (): Promise<void> => {
       if (inFlightRefresh) return inFlightRefresh;
 
       inFlightRefresh = (async () => {
         try {
           const response = await ctx.model.list();
+          if (response.data.length === 0) {
+            return;
+          }
           const nextEntries = new Map<string, readonly string[]>();
           for (const model of response.data) {
             nextEntries.set(
@@ -79,10 +73,8 @@ export const AdaptiveThinkingPlugin = Plugin.define({
           }
           catalogLoaded = true;
           lastRefreshAt = Date.now();
-          return true;
         } catch (error) {
-          console.error(`${LOG_PREFIX} Failed to list models:`, error);
-          return false;
+          logError("Failed to list models", error);
         } finally {
           inFlightRefresh = undefined;
         }
@@ -93,7 +85,7 @@ export const AdaptiveThinkingPlugin = Plugin.define({
 
     const host: AdaptiveThinkingHost = {
       async getSessionModel(sessionID) {
-        const tracked = getTrackedModel(sessionID);
+        const tracked = lastSeenModels.get(sessionID);
         if (tracked) return tracked;
 
         try {
@@ -107,7 +99,7 @@ export const AdaptiveThinkingPlugin = Plugin.define({
             return ref;
           }
         } catch (error) {
-          console.error(`${LOG_PREFIX} Failed to retrieve session ${sessionID}:`, error);
+          logError(`Failed to retrieve session ${sessionID}`, error);
         }
 
         return undefined;
@@ -141,27 +133,28 @@ export const AdaptiveThinkingPlugin = Plugin.define({
         });
       },
 
-      logError(message, error) {
-        if (error !== undefined) {
-          console.error(`${LOG_PREFIX} ${message}:`, error);
-        } else {
-          console.error(`${LOG_PREFIX} ${message}`);
-        }
-      },
+      logError,
     };
 
     const core = createAdaptiveThinking(config, host);
     const disposables: Disposable[] = [];
+    const controller = new AbortController();
 
-    const disposeRegistrations = async () => {
+    const teardown = async () => {
+      controller.abort();
       const results = await Promise.allSettled(
-        disposables.splice(0).map((registration) => registration.dispose()),
+        disposables.splice(0).map(async (registration) => registration.dispose()),
       );
       for (const result of results) {
         if (result.status === "rejected") {
-          console.error(`${LOG_PREFIX} Failed to dispose registration:`, result.reason);
+          logError("Failed to dispose registration", result.reason);
         }
       }
+      core.dispose();
+      lastSeenModels.clear();
+      variantCache.clear();
+      catalogLoaded = false;
+      lastRefreshAt = 0;
     };
 
     try {
@@ -189,7 +182,7 @@ export const AdaptiveThinkingPlugin = Plugin.define({
           if (event.kind === "primary") {
             trackModel(event.sessionID, event.model);
           }
-          const override = await core.resolveModel(event);
+          const override = await core.resolveTurnOverride(event);
           if (override !== undefined) {
             event.model = {
               ...event.model,
@@ -206,14 +199,10 @@ export const AdaptiveThinkingPlugin = Plugin.define({
         }),
       );
     } catch (error) {
-      await disposeRegistrations();
-      core.dispose();
-      lastSeenModels.clear();
-      variantCache.clear();
+      await teardown();
       throw error;
     }
 
-    const controller = new AbortController();
     const runEventLoop = async () => {
       try {
         for await (const event of ctx.event.subscribe({
@@ -225,47 +214,21 @@ export const AdaptiveThinkingPlugin = Plugin.define({
               core.clearTurnOverride(event.data.sessionID);
             }
           } catch (error) {
-            console.error(`${LOG_PREFIX} Error handling session.status event:`, error);
+            logError("Error handling session.status event", error);
           }
         }
       } catch (error) {
-        if (controller.signal.aborted || isAbortError(error)) {
+        if (controller.signal.aborted) {
           return;
         }
-        console.error(`${LOG_PREFIX} Event subscription failed:`, error);
+        logError("Event subscription failed", error);
       }
     };
 
     void runEventLoop();
 
-    return async () => {
-      controller.abort();
-      await disposeRegistrations();
-      core.dispose();
-      lastSeenModels.clear();
-      variantCache.clear();
-      catalogLoaded = false;
-      lastRefreshAt = 0;
-    };
+    return teardown;
   },
 });
 
 export default AdaptiveThinkingPlugin;
-
-export {
-  createAdaptiveThinking,
-  ToolInputSchema,
-  type AdaptiveThinkingHost,
-  type AdaptiveThinkingOptions,
-  type ModelIdentity,
-  type ModelRef,
-  type SystemPart,
-  type ToolInput,
-} from "./adaptive-thinking.js";
-export {
-  configDefaults,
-  ConfigSchema,
-  defaultSystemPrompt,
-  parseConfig,
-  type AdaptiveThinkingConfig,
-} from "./config.js";
