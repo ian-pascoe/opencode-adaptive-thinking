@@ -17,3 +17,6 @@ Desktop.ini
 .#*
 *.bak
 *.tmp
+
+# offrig local overrides
+offrig.local.toml

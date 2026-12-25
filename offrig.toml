@@ -1,0 +1,21 @@
+# offrig Environment for opencode-adaptive-thinking.
+# Personal Rig selection and local overrides belong in gitignored `offrig.local.toml`.
+# pnpm comes from mise.toml in Layer 0; install Node 24 to match CI.
+
+[env]
+setup = "mise use -g node@24 && mise reshim"
+
+[deps]
+lockfiles = ["pnpm-lock.yaml"]
+command = "CI=1 pnpm install --frozen-lockfile"
+
+[sync]
+remote_only = ["dist"]
+
+[resources]
+cpu = 4
+memory_mib = 8192
+disk_mib = 10240
+
+[run.env]
+CI = "1"
