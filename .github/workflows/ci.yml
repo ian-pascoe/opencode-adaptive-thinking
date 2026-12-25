@@ -32,17 +32,44 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check formatting
-        run: pnpm format:check
+      - name: Run format, lint, typecheck, test, & build in parallel
+        shell: bash
+        run: |
+          set -uo pipefail
+          log_dir="$(mktemp -d)"
+          trap 'rm -rf "$log_dir"' EXIT
 
-      - name: Lint
-        run: pnpm lint
+          pnpm format:check >"$log_dir/format.log" 2>&1 & pid_format=$!
+          pnpm lint >"$log_dir/lint.log" 2>&1 & pid_lint=$!
+          pnpm typecheck >"$log_dir/typecheck.log" 2>&1 & pid_typecheck=$!
+          pnpm test >"$log_dir/test.log" 2>&1 & pid_test=$!
+          pnpm build >"$log_dir/build.log" 2>&1 & pid_build=$!
 
-      - name: Typecheck
-        run: pnpm typecheck
+          rc=0
+          wait "$pid_format"; rc_format=$?
+          wait "$pid_lint"; rc_lint=$?
+          wait "$pid_typecheck"; rc_typecheck=$?
+          wait "$pid_test"; rc_test=$?
+          wait "$pid_build"; rc_build=$?
 
-      - name: Test
-        run: pnpm test
+          for pair in \
+            "Format:format:$rc_format" \
+            "Lint:lint:$rc_lint" \
+            "Typecheck:typecheck:$rc_typecheck" \
+            "Test:test:$rc_test" \
+            "Build:build:$rc_build"; do
+            IFS=':' read -r label name code <<< "$pair"
+            if [ "$code" -eq 0 ]; then
+              echo "::group::${label} (passed)"
+            else
+              echo "::group::${label} (failed, exit ${code})"
+              rc=1
+            fi
+            cat "$log_dir/${name}.log"
+            echo "::endgroup::"
+            if [ "$code" -ne 0 ]; then
+              echo "::error::${label} failed (exit ${code})"
+            fi
+          done
 
-      - name: Build
-        run: pnpm build
+          exit "$rc"
