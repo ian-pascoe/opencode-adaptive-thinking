@@ -2,6 +2,8 @@ import * as z from "zod/v4";
 import type { AdaptiveThinkingConfig } from "./config.js";
 import { LruCache } from "./lru-cache.js";
 
+const MAX_TURN_OVERRIDES = 500;
+
 export type RequestKind = "primary" | "compaction" | "title" | "generate";
 
 export interface ModelIdentity {
@@ -26,6 +28,11 @@ export interface AdaptiveThinkingHost {
     model: ModelIdentity & { readonly variant: string },
   ): Promise<void>;
   logError(message: string, error?: unknown): void;
+}
+
+interface TurnOverrideEntry {
+  // Entry identity distinguishes clear/replace/ABA across the async variant lookup.
+  readonly variant: string;
 }
 
 export const ToolInputSchema = z.object({
@@ -62,7 +69,7 @@ function formatErrorMessage(error: unknown): string {
 }
 
 export function createAdaptiveThinking(config: AdaptiveThinkingConfig, host: AdaptiveThinkingHost) {
-  const turnOverrides = new LruCache<string, { readonly variant: string }>(500);
+  const turnOverrides = new LruCache<string, TurnOverrideEntry>(MAX_TURN_OVERRIDES);
 
   const formatGuidance = (validVariants: readonly string[], activeVariant?: string): string => {
     const segments: string[] = [];

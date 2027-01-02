@@ -33,6 +33,27 @@ function createConfig(overrides?: Partial<AdaptiveThinkingConfig>): AdaptiveThin
   };
 }
 
+function createDeferredVariantHost() {
+  const listModelVariants = vi.fn(async (): Promise<readonly string[]> => DEFAULT_VARIANTS);
+  const host = createHost({ listModelVariants });
+  let resolveVariants: ((variants: readonly string[]) => void) | undefined;
+
+  return {
+    host,
+    deferNextLookup() {
+      listModelVariants.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveVariants = resolve;
+          }),
+      );
+    },
+    resolveDeferredLookup(variants: readonly string[] = DEFAULT_VARIANTS) {
+      resolveVariants!(variants);
+    },
+  };
+}
+
 describe("createAdaptiveThinking", () => {
   test("sets a Turn Override on persist=false and applies it only on primary requests", async () => {
     const host = createHost();
@@ -140,51 +161,36 @@ describe("createAdaptiveThinking", () => {
   });
 
   test("returns undefined when the Turn Override is cleared while variants are being resolved", async () => {
-    const listModelVariants = vi.fn(async (): Promise<readonly string[]> => DEFAULT_VARIANTS);
-    const host = createHost({ listModelVariants });
+    const { host, deferNextLookup, resolveDeferredLookup } = createDeferredVariantHost();
     const core = createAdaptiveThinking(createConfig(), host);
     await core.executeTool({ level: "low", persist: false }, "ses_1");
 
-    let resolveVariants: ((variants: readonly string[]) => void) | undefined;
-    listModelVariants.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveVariants = resolve;
-        }),
-    );
-
+    deferNextLookup();
     const pending = core.resolveTurnOverride({
       sessionID: "ses_1",
       kind: "primary",
       model: { ...DEFAULT_MODEL, variant: "medium" },
     });
     core.clearTurnOverride("ses_1");
-    resolveVariants!(DEFAULT_VARIANTS);
+    resolveDeferredLookup();
 
     await expect(pending).resolves.toBeUndefined();
   });
 
   test("does not return or delete a Turn Override replaced while variants are being resolved", async () => {
-    const listModelVariants = vi.fn(async (): Promise<readonly string[]> => DEFAULT_VARIANTS);
-    const host = createHost({ listModelVariants });
+    const { host, deferNextLookup, resolveDeferredLookup } = createDeferredVariantHost();
     const core = createAdaptiveThinking(createConfig(), host);
     await core.executeTool({ level: "low", persist: false }, "ses_1");
 
-    let resolveVariants: ((variants: readonly string[]) => void) | undefined;
-    listModelVariants.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveVariants = resolve;
-        }),
-    );
-
+    deferNextLookup();
     const pending = core.resolveTurnOverride({
       sessionID: "ses_1",
       kind: "primary",
       model: { ...DEFAULT_MODEL, variant: "medium" },
     });
     await core.executeTool({ level: "high", persist: false }, "ses_1");
-    resolveVariants!(DEFAULT_VARIANTS);
+    // Superseded "low" is not in the resolved Variant list, but must not delete the newer override.
+    resolveDeferredLookup(["medium", "high"]);
 
     await expect(pending).resolves.toBeUndefined();
     await expect(
@@ -197,19 +203,11 @@ describe("createAdaptiveThinking", () => {
   });
 
   test("treats a same-value Turn Override recreated during lookup as a new entry (ABA)", async () => {
-    const listModelVariants = vi.fn(async (): Promise<readonly string[]> => DEFAULT_VARIANTS);
-    const host = createHost({ listModelVariants });
+    const { host, deferNextLookup, resolveDeferredLookup } = createDeferredVariantHost();
     const core = createAdaptiveThinking(createConfig(), host);
     await core.executeTool({ level: "low", persist: false }, "ses_1");
 
-    let resolveVariants: ((variants: readonly string[]) => void) | undefined;
-    listModelVariants.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveVariants = resolve;
-        }),
-    );
-
+    deferNextLookup();
     const pending = core.resolveTurnOverride({
       sessionID: "ses_1",
       kind: "primary",
@@ -217,7 +215,7 @@ describe("createAdaptiveThinking", () => {
     });
     core.clearTurnOverride("ses_1");
     await core.executeTool({ level: "low", persist: false }, "ses_1");
-    resolveVariants!(DEFAULT_VARIANTS);
+    resolveDeferredLookup();
 
     await expect(pending).resolves.toBeUndefined();
     await expect(
