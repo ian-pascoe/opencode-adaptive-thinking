@@ -1,5 +1,11 @@
 # opencode-adaptive-thinking
 
+## 1.0.1
+
+### Patch Changes
+
+- [#38](https://github.com/ian-pascoe/opencode-adaptive-thinking/pull/38) [`bea3639`](https://github.com/ian-pascoe/opencode-adaptive-thinking/commit/bea3639a3bbd715df0a2012895a42e09e791e1bf) Thanks [@ian-pascoe](https://github.com/ian-pascoe)! - Fix three concurrency bugs: preserve and delete Turn Overrides atomically across async variant lookup, enforce the 30s unknown-model refresh cooldown after failed or empty post-load catalog refreshes, and prevent in-flight catalog refreshes from repopulating cache state or logging errors after teardown.
+
 ## 1.0.0
 
 ### Major Changes
