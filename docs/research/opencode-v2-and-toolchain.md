@@ -2,6 +2,8 @@
 
 Research date: 2026-12-22. All claims cite primary sources directly (`anomalyco/opencode` tag `v2.6.7`, npm registry manifests/tarballs, and upstream GitHub releases/source).
 
+> **Repo status note (post-research):** The repository has since applied the toolchain and repo recommendations in this snapshot. Current state: `.opencode/opencode.jsonc` uses `"plugins": ["../"]`; `package.json` `"typecheck"` is `"tsc --noEmit"`; `tsconfig.json` uses `"types": ["node"]` and omits `esModuleInterop`; all three workflows use `pnpm/action-setup@v6`; `release.yml` uses `changesets/action@v2` with kebab-case inputs; and `pnpm-workspace.yaml`'s `minimumReleaseAgeExclude` lists `oxfmt`/`oxlint` bindings instead of `@typescript/native-preview*`. Claims below about the repo's then-current files are preserved as the 2026-12-22 snapshot.
+
 ---
 
 ## Executive Summary — Key Surprises & Contradictions

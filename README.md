@@ -64,7 +64,7 @@ The plugin accepts these optional settings:
 
 ## Behavior
 
-Agents receive system guidance to actively choose the lowest reasoning effort that can safely complete the task. The plugin also exposes the configured tool, `set_reasoning_effort` by default, with these arguments:
+Agents receive system guidance to manage reasoning effort actively: lowering it for trivial or routine turns and raising it for ambiguity, debugging, risky changes, or multi-step synthesis. The plugin also exposes the configured tool, `set_reasoning_effort` by default, with these arguments:
 
 - `level`: one of the valid reasoning-effort variants for the current model.
 - `persist`: when `true`, persist the selected variant on the session via OpenCode (`switchModel`) and clear any active turn override. When `false` or omitted, apply a turn-scoped override to subsequent primary requests in the current turn and clear it when the session returns to idle.
