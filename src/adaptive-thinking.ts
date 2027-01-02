@@ -2,7 +2,7 @@ import * as z from "zod/v4";
 import type { AdaptiveThinkingConfig } from "./config.js";
 import { LruCache } from "./lru-cache.js";
 
-const DEFAULT_MAX_TURN_OVERRIDES = 500;
+const MAX_TURN_OVERRIDES = 500;
 
 export type RequestKind = "primary" | "compaction" | "title" | "generate";
 
@@ -30,8 +30,9 @@ export interface AdaptiveThinkingHost {
   logError(message: string, error?: unknown): void;
 }
 
-export interface AdaptiveThinkingOptions {
-  readonly maxTurnOverrides?: number;
+interface TurnOverrideEntry {
+  // Entry identity distinguishes clear/replace/ABA across the async variant lookup.
+  readonly variant: string;
 }
 
 export const ToolInputSchema = z.object({
@@ -67,13 +68,8 @@ function formatErrorMessage(error: unknown): string {
   return String(error);
 }
 
-export function createAdaptiveThinking(
-  config: AdaptiveThinkingConfig,
-  host: AdaptiveThinkingHost,
-  options?: AdaptiveThinkingOptions,
-) {
-  const maxTurnOverrides = options?.maxTurnOverrides ?? DEFAULT_MAX_TURN_OVERRIDES;
-  const turnOverrides = new LruCache<string, string>(maxTurnOverrides);
+export function createAdaptiveThinking(config: AdaptiveThinkingConfig, host: AdaptiveThinkingHost) {
+  const turnOverrides = new LruCache<string, TurnOverrideEntry>(MAX_TURN_OVERRIDES);
 
   const formatGuidance = (validVariants: readonly string[], activeVariant?: string): string => {
     const segments: string[] = [];
@@ -100,16 +96,17 @@ export function createAdaptiveThinking(
     }): Promise<string | undefined> {
       if (event.kind !== "primary") return undefined;
 
-      const override = turnOverrides.get(event.sessionID);
-      if (override === undefined) return undefined;
+      const entry = turnOverrides.get(event.sessionID);
+      if (entry === undefined) return undefined;
 
       const validVariants = await host.listModelVariants(event.model);
-      if (!validVariants.includes(override)) {
+      if (turnOverrides.get(event.sessionID) !== entry) return undefined;
+      if (!validVariants.includes(entry.variant)) {
         turnOverrides.delete(event.sessionID);
         return undefined;
       }
 
-      return override;
+      return entry.variant;
     },
 
     async applyGuidance<T extends SystemPart>(model: ModelRef, system: T[]): Promise<void> {
@@ -176,7 +173,7 @@ export function createAdaptiveThinking(
         }
         turnOverrides.delete(sessionID);
       } else {
-        turnOverrides.set(sessionID, input.level);
+        turnOverrides.set(sessionID, { variant: input.level });
       }
 
       return { content: `Reasoning effort set to ${input.level}` };

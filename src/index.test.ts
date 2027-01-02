@@ -12,7 +12,6 @@ interface MockToolDefinition {
 
 interface MockEventQueue {
   push(event: unknown): void;
-  finish(): void;
   fail(error: unknown): void;
 }
 
@@ -36,14 +35,6 @@ function createEventQueue() {
         current.resolve({ value: event, done: false });
       } else {
         buffered.push(event);
-      }
-    },
-    finish() {
-      closed = true;
-      if (waiting) {
-        const current = waiting;
-        waiting = undefined;
-        current.resolve({ value: undefined, done: true });
       }
     },
     fail(error) {
@@ -109,11 +100,6 @@ function createEventQueue() {
 
 function createMockContext(options?: {
   pluginOptions?: Record<string, unknown>;
-  models?: Array<{
-    providerID: string;
-    id: string;
-    variants: Array<{ id: string }>;
-  }>;
   sessionModel?: { providerID: string; id: string; variant?: string };
 }) {
   const registeredTools: MockToolDefinition[] = [];
@@ -121,7 +107,7 @@ function createMockContext(options?: {
   const disposeFns: Array<ReturnType<typeof vi.fn>> = [];
   const { queue, subscribe } = createEventQueue();
 
-  const models = options?.models ?? [
+  const models = [
     {
       providerID: "openai",
       id: "gpt-5",
@@ -178,6 +164,27 @@ async function flushMicrotasks(ticks = 5): Promise<void> {
   }
 }
 
+function createPrimaryResolveEvent() {
+  return {
+    sessionID: "ses_1",
+    agent: "build",
+    kind: "primary" as const,
+    model: { providerID: "openai", id: "gpt-5", variant: "medium" },
+  };
+}
+
+function createContextEvent(options?: {
+  sessionID?: string;
+  model?: { providerID: string; id: string; variant?: string };
+  text?: string;
+}) {
+  return {
+    sessionID: options?.sessionID ?? "ses_1",
+    model: options?.model ?? { providerID: "openai", id: "gpt-5" },
+    system: [{ type: "text", text: options?.text ?? "Base." }],
+  };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -221,12 +228,7 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
     expect(tool.name).toBe("set_reasoning_effort");
 
     // Step 1: resolveModel tracks active model
-    const resolveEvent = {
-      sessionID: "ses_1",
-      agent: "build",
-      kind: "primary",
-      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
-    };
+    const resolveEvent = createPrimaryResolveEvent();
     await hooks.get("experimental.model.resolve")!(resolveEvent);
     expect(resolveEvent.model.variant).toBe("medium");
 
@@ -244,24 +246,15 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
 
     // Next step in same turn: experimental.step(first: false) keeps override; model.resolve applies it
     await hooks.get("experimental.step")!({ sessionID: "ses_1", first: false, messages: [] });
-    const nextResolve = {
-      sessionID: "ses_1",
-      agent: "build",
-      kind: "primary",
-      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
-    };
+    const nextResolve = createPrimaryResolveEvent();
     await hooks.get("experimental.model.resolve")!(nextResolve);
     expect(nextResolve.model.variant).toBe("high");
 
     // context hook injects Guidance with the overridden variant
-    const system = [{ type: "text", text: "Base prompt." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
-      model: nextResolve.model,
-      system,
-    });
-    expect(system).toHaveLength(2);
-    expect(system[1]?.text).toContain("Current reasoning effort level: high.");
+    const contextEvent = createContextEvent({ model: nextResolve.model, text: "Base prompt." });
+    await hooks.get("context")!(contextEvent);
+    expect(contextEvent.system).toHaveLength(2);
+    expect(contextEvent.system[1]?.text).toContain("Current reasoning effort level: high.");
 
     // session.status idle clears Turn Override
     queue.push({
@@ -270,24 +263,14 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
     });
     await flushMicrotasks();
 
-    const afterIdleResolve = {
-      sessionID: "ses_1",
-      agent: "build",
-      kind: "primary",
-      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
-    };
+    const afterIdleResolve = createPrimaryResolveEvent();
     await hooks.get("experimental.model.resolve")!(afterIdleResolve);
     expect(afterIdleResolve.model.variant).toBe("medium");
 
     // experimental.step(first: true) also clears Turn Override synchronously (belt-and-suspenders)
     await tool.execute({ level: "low", persist: false }, toolContext);
     await hooks.get("experimental.step")!({ sessionID: "ses_1", first: true, messages: [] });
-    const afterFirstStep = {
-      sessionID: "ses_1",
-      agent: "build",
-      kind: "primary",
-      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
-    };
+    const afterFirstStep = createPrimaryResolveEvent();
     await hooks.get("experimental.model.resolve")!(afterFirstStep);
     expect(afterFirstStep.model.variant).toBe("medium");
 
@@ -341,30 +324,18 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
 
     const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
 
-    const firstSystem = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: firstSystem,
-    });
-    expect(firstSystem).toHaveLength(1);
+    const firstContext = createContextEvent();
+    await hooks.get("context")!(firstContext);
+    expect(firstContext.system).toHaveLength(1);
     expect(errorSpy).toHaveBeenCalledTimes(1);
 
-    const secondSystem = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: secondSystem,
-    });
-    expect(secondSystem).toHaveLength(2);
+    const secondContext = createContextEvent();
+    await hooks.get("context")!(secondContext);
+    expect(secondContext.system).toHaveLength(2);
 
-    const thirdSystem = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: thirdSystem,
-    });
-    expect(thirdSystem).toHaveLength(2);
+    const thirdContext = createContextEvent();
+    await hooks.get("context")!(thirdContext);
+    expect(thirdContext.system).toHaveLength(2);
     // 1 failed call + 1 successful call cached for the 3rd call
     expect(ctx.model.list).toHaveBeenCalledTimes(2);
 
@@ -384,18 +355,10 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
 
     const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
 
-    const sys1 = [{ type: "text", text: "One." }];
-    const sys2 = [{ type: "text", text: "Two." }];
-    const p1 = hooks.get("context")!({
-      sessionID: "ses_1",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: sys1,
-    });
-    const p2 = hooks.get("context")!({
-      sessionID: "ses_2",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: sys2,
-    });
+    const context1 = createContextEvent({ text: "One." });
+    const context2 = createContextEvent({ sessionID: "ses_2", text: "Two." });
+    const p1 = hooks.get("context")!(context1);
+    const p2 = hooks.get("context")!(context2);
 
     expect(ctx.model.list).toHaveBeenCalledTimes(1);
     resolveList!({
@@ -403,8 +366,8 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
       data: [{ providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] }],
     });
     await Promise.all([p1, p2]);
-    expect(sys1).toHaveLength(2);
-    expect(sys2).toHaveLength(2);
+    expect(context1.system).toHaveLength(2);
+    expect(context2.system).toHaveLength(2);
 
     queue.fail(new Error("bus dropped"));
     await flushMicrotasks();
@@ -439,44 +402,32 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
     const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
 
     // Pre-settlement empty list is NOT cached
-    const sysEmpty = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: sysEmpty,
-    });
-    expect(sysEmpty).toHaveLength(1);
+    const emptyContext = createContextEvent();
+    await hooks.get("context")!(emptyContext);
+    expect(emptyContext.system).toHaveLength(1);
 
     // Next call retries immediately and populates cache
-    const sysPopulated = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
-      model: { providerID: "openai", id: "gpt-5" },
-      system: sysPopulated,
-    });
-    expect(sysPopulated).toHaveLength(2);
+    const populatedContext = createContextEvent();
+    await hooks.get("context")!(populatedContext);
+    expect(populatedContext.system).toHaveLength(2);
     expect(ctx.model.list).toHaveBeenCalledTimes(2);
 
     // Unknown model inside 30s cooldown does NOT re-fetch
     now += 10_000;
-    const sysCooldown = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
+    const cooldownContext = createContextEvent({
       model: { providerID: "anthropic", id: "claude-sonnet" },
-      system: sysCooldown,
     });
-    expect(sysCooldown).toHaveLength(1);
+    await hooks.get("context")!(cooldownContext);
+    expect(cooldownContext.system).toHaveLength(1);
     expect(ctx.model.list).toHaveBeenCalledTimes(2);
 
     // Unknown model after 30s cooldown refreshes catalog
     now += 25_000;
-    const sysRefreshed = [{ type: "text", text: "Base." }];
-    await hooks.get("context")!({
-      sessionID: "ses_1",
+    const refreshedContext = createContextEvent({
       model: { providerID: "anthropic", id: "claude-sonnet" },
-      system: sysRefreshed,
     });
-    expect(sysRefreshed).toHaveLength(2);
+    await hooks.get("context")!(refreshedContext);
+    expect(refreshedContext.system).toHaveLength(2);
     expect(ctx.model.list).toHaveBeenCalledTimes(3);
 
     // Non-primary resolve does NOT overwrite lastSeenModels
@@ -499,6 +450,155 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
     await cleanup!();
   });
 
+  test("enforces the 30s unknown-model refresh cooldown after a failed post-load refresh", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, hooks } = createMockContext();
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    await hooks.get("context")!(createContextEvent());
+    expect(ctx.model.list).toHaveBeenCalledTimes(1);
+
+    now += 30_000;
+    ctx.model.list.mockRejectedValueOnce(new Error("outage"));
+    const failedContext = createContextEvent({
+      model: { providerID: "anthropic", id: "claude-sonnet" },
+    });
+    await hooks.get("context")!(failedContext);
+    expect(failedContext.system).toHaveLength(1);
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    now += 10_000;
+    await hooks.get("context")!(
+      createContextEvent({ model: { providerID: "anthropic", id: "claude-sonnet" } }),
+    );
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    now += 20_000;
+    ctx.model.list.mockResolvedValueOnce({
+      location: { id: "loc_1" },
+      data: [
+        { providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] },
+        { providerID: "anthropic", id: "claude-sonnet", variants: [{ id: "medium" }] },
+      ],
+    });
+    const recoveredContext = createContextEvent({
+      model: { providerID: "anthropic", id: "claude-sonnet" },
+    });
+    await hooks.get("context")!(recoveredContext);
+    expect(recoveredContext.system).toHaveLength(2);
+    expect(ctx.model.list).toHaveBeenCalledTimes(3);
+
+    await cleanup!();
+  });
+
+  test("enforces the 30s unknown-model refresh cooldown after an empty post-load refresh", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { ctx, hooks } = createMockContext();
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    const initialContext = createContextEvent();
+    await hooks.get("context")!(initialContext);
+    expect(initialContext.system).toHaveLength(2);
+    expect(ctx.model.list).toHaveBeenCalledTimes(1);
+
+    now += 30_000;
+    ctx.model.list.mockResolvedValueOnce({ location: { id: "loc_1" }, data: [] });
+    const emptyContext = createContextEvent({
+      model: { providerID: "anthropic", id: "claude-sonnet" },
+    });
+    await hooks.get("context")!(emptyContext);
+    expect(emptyContext.system).toHaveLength(1);
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    now += 10_000;
+    await hooks.get("context")!(
+      createContextEvent({ model: { providerID: "anthropic", id: "claude-sonnet" } }),
+    );
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    const cachedContext = createContextEvent();
+    await hooks.get("context")!(cachedContext);
+    expect(cachedContext.system).toHaveLength(2);
+    expect(ctx.model.list).toHaveBeenCalledTimes(2);
+
+    now += 20_000;
+    ctx.model.list.mockResolvedValueOnce({
+      location: { id: "loc_1" },
+      data: [
+        { providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] },
+        { providerID: "anthropic", id: "claude-sonnet", variants: [{ id: "medium" }] },
+      ],
+    });
+    const recoveredContext = createContextEvent({
+      model: { providerID: "anthropic", id: "claude-sonnet" },
+    });
+    await hooks.get("context")!(recoveredContext);
+    expect(recoveredContext.system).toHaveLength(2);
+    expect(ctx.model.list).toHaveBeenCalledTimes(3);
+
+    await cleanup!();
+  });
+
+  test("ignores an in-flight model.list() that resolves after teardown", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, hooks } = createMockContext();
+    let resolveList: ((value: any) => void) | undefined;
+    ctx.model.list.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    const contextEvent = createContextEvent();
+    const pending = hooks.get("context")!(contextEvent);
+    expect(ctx.model.list).toHaveBeenCalledTimes(1);
+
+    await cleanup!();
+    resolveList!({
+      location: { id: "loc_1" },
+      data: [{ providerID: "openai", id: "gpt-5", variants: [{ id: "low" }, { id: "high" }] }],
+    });
+    await pending;
+
+    expect(contextEvent.system).toHaveLength(1);
+    expect(errorSpy).not.toHaveBeenCalled();
+
+    const afterTeardownContext = createContextEvent();
+    await hooks.get("context")!(afterTeardownContext);
+    expect(ctx.model.list).toHaveBeenCalledTimes(1);
+    expect(afterTeardownContext.system).toHaveLength(1);
+  });
+
+  test("does not log an in-flight model.list() failure that rejects after teardown", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { ctx, hooks } = createMockContext();
+    let rejectList: ((error: unknown) => void) | undefined;
+    ctx.model.list.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectList = reject;
+        }),
+    );
+    const cleanup = await AdaptiveThinkingPlugin.setup(ctx as never);
+
+    const contextEvent = createContextEvent();
+    const pending = hooks.get("context")!(contextEvent);
+    expect(ctx.model.list).toHaveBeenCalledTimes(1);
+
+    await cleanup!();
+    rejectList!(new Error("late failure"));
+    await pending;
+
+    expect(contextEvent.system).toHaveLength(1);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
   test("handles session.get errors, non-idle status events, unexpected upstream AbortErrors, and resilient teardown", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const { ctx, hooks, registeredTools, disposeFns, queue, subscribe } = createMockContext();
@@ -519,12 +619,7 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
     expect(errorSpy).toHaveBeenCalledTimes(1);
 
     // busy/retry status events do NOT clear Turn Override
-    await hooks.get("experimental.model.resolve")!({
-      sessionID: "ses_1",
-      agent: "build",
-      kind: "primary",
-      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
-    });
+    await hooks.get("experimental.model.resolve")!(createPrimaryResolveEvent());
     await registeredTools[0]!.execute({ level: "low", persist: false }, { sessionID: "ses_1" });
     queue.push({ type: "session.status", data: { sessionID: "ses_1", status: { type: "busy" } } });
     queue.push({
@@ -533,12 +628,7 @@ describe("AdaptiveThinkingPlugin (OpenCode v2 adapter)", () => {
     });
     await flushMicrotasks();
 
-    const resolveAfterBusy = {
-      sessionID: "ses_1",
-      agent: "build",
-      kind: "primary",
-      model: { providerID: "openai", id: "gpt-5", variant: "medium" },
-    };
+    const resolveAfterBusy = createPrimaryResolveEvent();
     await hooks.get("experimental.model.resolve")!(resolveAfterBusy);
     expect(resolveAfterBusy.model.variant).toBe("low");
 
