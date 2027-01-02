@@ -26,7 +26,3 @@ export const ConfigSchema = z
   .default(configDefaults);
 
 export type AdaptiveThinkingConfig = z.output<typeof ConfigSchema>;
-
-export function parseConfig(options: unknown) {
-  return ConfigSchema.safeParse(options);
-}

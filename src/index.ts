@@ -5,7 +5,7 @@ import {
   type AdaptiveThinkingHost,
   type ModelIdentity,
 } from "./adaptive-thinking.js";
-import { parseConfig } from "./config.js";
+import { ConfigSchema } from "./config.js";
 import { LruCache } from "./lru-cache.js";
 
 const PLUGIN_ID = "opencode-adaptive-thinking";
@@ -32,7 +32,7 @@ function logError(message: string, error?: unknown): void {
 export const AdaptiveThinkingPlugin = Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
-    const parsedConfig = parseConfig(ctx.options);
+    const parsedConfig = ConfigSchema.safeParse(ctx.options);
     if (!parsedConfig.success) {
       logError(`Invalid plugin configuration: ${parsedConfig.error.message}`);
       return;
@@ -46,17 +46,20 @@ export const AdaptiveThinkingPlugin = Plugin.define({
       lastSeenModels.set(sessionID, { providerID: model.providerID, id: model.id });
     };
 
-    const variantCache = new Map<string, readonly string[]>();
+    let variantCache = new Map<string, readonly string[]>();
     let catalogLoaded = false;
     let lastRefreshAt = 0;
     let inFlightRefresh: Promise<void> | undefined;
+    const controller = new AbortController();
 
     const refreshModelCatalog = async (): Promise<void> => {
+      if (controller.signal.aborted) return;
       if (inFlightRefresh) return inFlightRefresh;
 
       inFlightRefresh = (async () => {
         try {
           const response = await ctx.model.list();
+          if (controller.signal.aborted) return;
           if (response.data.length === 0) {
             return;
           }
@@ -67,15 +70,15 @@ export const AdaptiveThinkingPlugin = Plugin.define({
               model.variants.map((variant) => variant.id),
             );
           }
-          variantCache.clear();
-          for (const [key, variants] of nextEntries) {
-            variantCache.set(key, variants);
-          }
+          variantCache = nextEntries;
           catalogLoaded = true;
-          lastRefreshAt = Date.now();
         } catch (error) {
+          if (controller.signal.aborted) return;
           logError("Failed to list models", error);
         } finally {
+          if (!controller.signal.aborted && catalogLoaded) {
+            lastRefreshAt = Date.now();
+          }
           inFlightRefresh = undefined;
         }
       })();
@@ -138,7 +141,6 @@ export const AdaptiveThinkingPlugin = Plugin.define({
 
     const core = createAdaptiveThinking(config, host);
     const disposables: Disposable[] = [];
-    const controller = new AbortController();
 
     const teardown = async () => {
       controller.abort();
@@ -152,7 +154,7 @@ export const AdaptiveThinkingPlugin = Plugin.define({
       }
       core.dispose();
       lastSeenModels.clear();
-      variantCache.clear();
+      variantCache = new Map<string, readonly string[]>();
       catalogLoaded = false;
       lastRefreshAt = 0;
     };
